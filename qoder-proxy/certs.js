@@ -92,4 +92,44 @@ function ensureCerts(dir) {
   }
 }
 
-module.exports = { ensureCerts, findOpenSSL };
+/**
+ * 为任意主机签一张 leaf 证书（复用已有 CA，不重新生成 CA）。
+ * 用途：MITM 一个"本机要静默应答"的主机（如被 DNS 拦掉的遥测域名），
+ * 需要一张 SAN 匹配该域名的证书，否则客户端会在 TLS 阶段失败。
+ * 证书落盘缓存，第二次启动直接复用。
+ * 返回 { ok, keyPath, crtPath } 或 { ok:false, error }
+ */
+function ensureHostCert(dir, host) {
+  const safe = String(host).toLowerCase().replace(/[^a-z0-9.-]/g, '_');
+  const keyPath = path.join(dir, `host-${safe}.key`);
+  const crtPath = path.join(dir, `host-${safe}.crt`);
+  if (fs.existsSync(keyPath) && fs.existsSync(crtPath)) return { ok: true, keyPath, crtPath };
+
+  const ossl = findOpenSSL();
+  if (!ossl) return { ok: false, error: '缺少证书，且找不到 openssl' };
+  const caKey = path.join(dir, 'ca.key');
+  const caCrt = path.join(dir, 'ca.crt');
+  if (!fs.existsSync(caKey) || !fs.existsSync(caCrt)) return { ok: false, error: 'CA 缺失' };
+
+  const ext = path.join(dir, `host-${safe}.cnf`);
+  const csr = path.join(dir, `host-${safe}.csr`);
+  try {
+    fs.writeFileSync(ext, [
+      `subjectAltName=DNS:${host}`,
+      'keyUsage=digitalSignature,keyEncipherment',
+      'extendedKeyUsage=serverAuth',
+      '',
+    ].join('\n'));
+    run(ossl, ['genrsa', '-out', keyPath, '2048'], dir);
+    run(ossl, ['req', '-new', '-key', keyPath, '-out', csr, '-subj', `/CN=${host}`], dir);
+    run(ossl, ['x509', '-req', '-in', csr, '-CA', caCrt, '-CAkey', caKey,
+      '-CAcreateserial', '-out', crtPath, '-days', '3650', '-sha256', '-extfile', ext], dir);
+    try { fs.unlinkSync(csr); } catch { /* ignore */ }
+    try { fs.unlinkSync(ext); } catch { /* ignore */ }
+    return { ok: true, keyPath, crtPath };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+module.exports = { ensureCerts, ensureHostCert, findOpenSSL };

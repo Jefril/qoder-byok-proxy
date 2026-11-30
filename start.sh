@@ -78,9 +78,10 @@ start_all() {
   fi
   mkdir -p "$LOG_DIR"
 
-  # 干净出网：剥掉启动终端可能带的环境代理（Desktop 注入的隧道、Clash 等），
-  # 三个服务全部直连上游，行为与启动环境无关，拷到其他设备也一样。
-  unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NODE_USE_ENV_PROXY UPSTREAM_PROXY 2>/dev/null || true
+  # 出网：OpenCode 代理（8787）会读取 HTTP(S)_PROXY，可指向局域网盒子上的代理；
+  # IDE 代理（8788）不用这两个变量，行为不变。其余代理相关变量仍要清掉，
+  # 避免 Node / 工具链隐式启用系统代理（NODE_USE_ENV_PROXY）。
+  unset all_proxy ALL_PROXY NODE_USE_ENV_PROXY UPSTREAM_PROXY 2>/dev/null || true
 
   echo ""
   echo "启动 Qoder BYOK 服务"

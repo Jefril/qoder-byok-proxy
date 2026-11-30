@@ -93,8 +93,10 @@ function Start-All {
   }
   if (-not (Test-Path -LiteralPath $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
 
-  # 干净出网：剥掉启动终端可能带的环境代理，服务全部直连上游，与启动环境无关（跨设备一致）
-  foreach ($v in 'http_proxy','https_proxy','all_proxy','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NODE_USE_ENV_PROXY','UPSTREAM_PROXY') {
+  # 出网：OpenCode 代理（8787）会读取 HTTP(S)_PROXY，可指向局域网盒子上的代理；
+  # IDE 代理（8788）不用这两个变量，行为不变。其余代理相关变量仍要清掉，
+  # 避免 Node / 工具链隐式启用系统代理（NODE_USE_ENV_PROXY）。
+  foreach ($v in 'all_proxy','ALL_PROXY','NODE_USE_ENV_PROXY','UPSTREAM_PROXY') {
     Remove-Item -Path ('Env:' + $v) -ErrorAction SilentlyContinue
   }
 

@@ -108,6 +108,21 @@ function mitmHostsNow() {
   } catch { /* ignore */ }
   return set;
 }
+
+// 本机静默应答的主机：MITM 后直接回 204，不连上游、不发遥测。
+// 背景：Qoder（VS Code 系）会访问 default.exp-tas.com；本机 DNS 把它拦成 0.0.0.0，
+// 连接被瞬拒后它会无退避地重试（实测 ~1800 次 CONNECT/秒，日志和 CPU 双双打满）。
+// 给它一个"成功"的空响应，既保持屏蔽，又止住重试风暴。
+// config.json 的 sinkHosts 数组可追加其它需要同样处理的域名。
+const SINK_HOSTS = new Set(['default.exp-tas.com']);
+function sinkHostsNow() {
+  const set = new Set(SINK_HOSTS);
+  try {
+    const extra = loadConfig().sinkHosts;
+    if (Array.isArray(extra)) for (const h of extra) if (h) set.add(String(h).toLowerCase());
+  } catch { /* ignore */ }
+  return set;
+}
 const DIR = __dirname;
 const LOG = path.join(DIR, 'proxy.log');
 const BODY_DIR = path.join(DIR, 'bodies');
@@ -1126,12 +1141,59 @@ function forward(req, res, bodyChunks) {
   proxyReq.end(body);
 }
 
-const mitmServer = https.createServer({ key, cert }, (req, res) => {
+// sink 主机的证书上下文：每主机一张 leaf（复用同一个 CA），懒加载后缓存
+const sinkContexts = new Map();
+function sinkContextFor(host) {
+  if (sinkContexts.has(host)) return sinkContexts.get(host);
+  let ctx = null;
+  try {
+    const r = require('./certs').ensureHostCert(DIR, host);
+    if (r.ok) {
+      ctx = tls.createSecureContext({ key: fs.readFileSync(r.keyPath), cert: fs.readFileSync(r.crtPath) });
+    } else {
+      log({ kind: 'sink-cert-error', host, error: r.error });
+    }
+  } catch (e) {
+    log({ kind: 'sink-cert-error', host, error: e.message });
+  }
+  sinkContexts.set(host, ctx);
+  return ctx;
+}
+
+// 静默应答：不解析 body、不连上游，直接 204。日志按分钟汇总，避免风暴把日志打满。
+let sinkHits = 0;
+let sinkLogAt = 0;
+function serveSink(req, res, host) {
+  req.resume();
+  sinkHits++;
+  const now = Date.now();
+  if (now - sinkLogAt > 60000) {
+    log({ kind: 'sink', host, hits: sinkHits, sample: String(req.url || '').slice(0, 120) });
+    sinkHits = 0;
+    sinkLogAt = now;
+  }
+  res.writeHead(204, { 'content-length': '0' });
+  res.end();
+}
+
+const mitmServer = https.createServer({
+  key,
+  cert,
+  SNICallback: (servername, cb) => {
+    const h = String(servername || '').toLowerCase();
+    if (sinkHostsNow().has(h)) return cb(null, sinkContextFor(h));
+    cb(null, secureContext);
+  },
+}, (req, res) => {
+  const host = String(req.headers.host || '').split(':')[0].toLowerCase();
+  if (sinkHostsNow().has(host)) { serveSink(req, res, host); return; }
   const chunks = [];
   let size = 0;
   req.on('data', (c) => { if (size < 4 * 1024 * 1024) { chunks.push(c); size += c.length; } });
   req.on('end', () => forward(req, res, chunks));
 });
+// 启动时预签 sink 证书，避免第一次握手时 spawnSync(openssl) 卡住事件循环
+for (const h of sinkHostsNow()) sinkContextFor(h);
 
 const server = http.createServer((req, res) => {
   // Small status API used by the admin page and by the IDE live-model patch.
@@ -1166,12 +1228,14 @@ const server = http.createServer((req, res) => {
 });
 
 server.on('connect', (req, clientSocket, head) => {
-  const [host, portStr] = (req.url || '').split(':');
+  const [rawHost, portStr] = (req.url || '').split(':');
+  const host = String(rawHost || '').toLowerCase();
   const port = Number(portStr || 443);
   clientSocket.on('error', () => {});
   const mitmSet = mitmHostsNow();
+  const sinkSet = sinkHostsNow();
 
-  if (!mitmSet.has(host)) {
+  if (!mitmSet.has(host) && !sinkSet.has(host)) {
     log({ kind: 'tunnel', host, port });
     // transparent tunnel; optionally chained through UPSTREAM_PROXY
     if (!UPSTREAM_PROXY) {

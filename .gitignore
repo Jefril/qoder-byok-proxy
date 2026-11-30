@@ -8,6 +8,7 @@
 !/.gitignore
 !/start.ps1
 !/start.cmd
+!/autostart.vbs
 !/apply-all.ps1
 !/revert-all.ps1
 !/start.sh
@@ -40,6 +41,9 @@
 /qoder-proxy/ca.key
 /qoder-proxy/leaf.crt
 /qoder-proxy/leaf.key
+# 按主机签的静默应答证书（sink 主机用，复用同一 CA）
+/qoder-proxy/host-*.crt
+/qoder-proxy/host-*.key
 /qoder-proxy/*.srl
 /qoder-proxy/*.csr
 

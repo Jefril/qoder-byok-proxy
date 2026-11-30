@@ -24,7 +24,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import fs from "node:fs";
 import pathmod from "node:path";
@@ -37,17 +37,19 @@ const UPSTREAM_HOST = "opencode.ai";
 const PORT = Number(process.env.PORT || 8787);
 const HOST = "127.0.0.1";
 
+const CONFIG_PATH = pathmod.join(__dirname, "config.json");
+function loadConfig() {
+  try { return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8")); } catch { return {}; }
+}
+
 // API Key 来源（每次请求时读取，改 config.json 即时生效）：
 //   1. 环境变量 OPENCODE_API_KEY
 //   2. config.json 的 upstream.apiKey（activeProfile 正指向 opencode.ai 时）
 //   3. config.json 的 profiles 里任意 baseUrl 为 opencode.ai 的 profile
 //      （IDE 切到别的上游时，Desktop 仍能拿到 OpenCode 的 Key，互不影响）
-function loadApiKey() {
+function loadApiKey(cfg) {
   if (process.env.OPENCODE_API_KEY) return process.env.OPENCODE_API_KEY;
-  let cfg;
-  try {
-    cfg = JSON.parse(fs.readFileSync(pathmod.join(__dirname, "config.json"), "utf8"));
-  } catch { return null; }
+  if (!cfg) cfg = loadConfig();
   const isOC = (u) => {
     try {
       const h = new URL(u.baseUrl).hostname;
@@ -61,9 +63,8 @@ function loadApiKey() {
   return null;
 }
 
-// 稳定会话 ID：优先环境变量；否则读写项目目录下的 .opencode-session 文件。
-// 这样无论 launchd 拉起还是手动 node 启动，重启后 ID 都不变——上游按 session
-// 做的前缀缓存（cached_tokens）能持续命中，长对话不会每轮重新 prefill 整个上下文。
+// 固定会话 ID（兜底）：优先环境变量；否则读写项目目录下的 .opencode-session 文件。
+// 仍然保留，是为了在请求体解析失败、或用户显式要求固定会话时有个稳定值。
 const SESSION_FILE = pathmod.join(__dirname, ".opencode-session");
 const FALLBACK_SESSION = (() => {
   const fromEnv = String(process.env.OPENCODE_SESSION_ID || "").trim();
@@ -76,6 +77,69 @@ const FALLBACK_SESSION = (() => {
   try { fs.writeFileSync(SESSION_FILE, created + "\n", { mode: 0o600 }); } catch { /* 目录只读时退回随机值 */ }
   return created;
 })();
+
+// 按对话派生会话：如果所有对话共用同一个 session，上游的分前缀缓存会互相踩，
+// 不同上下文（主对话 / 子任务 / 压缩）还会在同一队列里排队。
+// 取"第一条用户消息"这类稳定内容做指纹——对话内每轮都不变（历史是追加的），
+// 新对话/子任务则天然分开。显式字段（prompt_cache_key、conversation_id…）优先。
+// config.opencode.sessionStrategy = "fixed" 可退回旧的全局会话行为。
+function textOfContent(c) {
+  if (typeof c === "string") return c;
+  if (Array.isArray(c)) return c.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("");
+  return "";
+}
+function explicitSessionKey(j) {
+  const keys = ["prompt_cache_key", "conversation_id", "conversationId",
+    "chat_id", "chatId", "session_id", "sessionId", "thread_id", "threadId"];
+  for (const k of keys) {
+    if (typeof j[k] === "string" && j[k].trim()) return `${k}=${j[k].trim()}`;
+  }
+  const md = j.metadata;
+  if (md && typeof md === "object") {
+    for (const k of keys) {
+      if (typeof md[k] === "string" && md[k].trim()) return `${k}=${md[k].trim()}`;
+    }
+  }
+  return "";
+}
+function anchorFromBody(j) {
+  if (Array.isArray(j.messages) && j.messages.length) {
+    const u = j.messages.find((m) => m && m.role === "user" && textOfContent(m.content).trim());
+    const t = textOfContent((u || j.messages[0] || {}).content).trim();
+    return t ? t.slice(0, 2000) : "";
+  }
+  // /v1/responses：instructions + 第一条输入的文本
+  const ins = typeof j.instructions === "string" ? j.instructions : "";
+  let t = "";
+  if (typeof j.input === "string") t = j.input;
+  else if (Array.isArray(j.input)) {
+    for (const it of j.input) {
+      const x = it && (typeof it.content === "string" ? it.content : textOfContent(it.content));
+      if (x) { t = x; break; }
+    }
+  }
+  return (ins + "\u0000" + t).slice(0, 2000);
+}
+function deriveSession(cfg, body, headerSession) {
+  if (process.env.OPENCODE_SESSION_ID) return { id: FALLBACK_SESSION, src: "env" };
+  const oc = (cfg && cfg.opencode) || {};
+  if (oc.sessionId) return { id: String(oc.sessionId).trim(), src: "cfg" };
+  if (headerSession) return { id: String(headerSession), src: "hdr" };
+  if (oc.sessionStrategy === "fixed" || !body || !body.length) {
+    return { id: FALLBACK_SESSION, src: "fixed" };
+  }
+  try {
+    const j = JSON.parse(body.toString("utf8"));
+    let src = "id";
+    let key = explicitSessionKey(j);
+    if (!key) { src = "conv"; key = anchorFromBody(j); }
+    if (key) {
+      const h = createHash("sha256").update(key).digest("hex").slice(0, 32);
+      return { id: "ses_qd_" + h, src };
+    }
+  } catch { /* 非 JSON body 退回固定会话 */ }
+  return { id: FALLBACK_SESSION, src: "fixed" };
+}
 
 // 不转发的 hop-by-hop 及由传输层重新生成的头
 const HOP_HEADERS = new Set([
@@ -152,11 +216,41 @@ function logLine(line) {
   } catch { /* 写日志失败不影响请求 */ }
 }
 
-// ---- 出站通道：本地 Clash 端口探测 + 真实可达性验证（跨设备通用，零配置）----
-// 只看端口通不通不够：机场节点全挂时 Clash 进程还在、端口照样通，请求会一直撞死路。
-// 所以每 30s 额外做一次到 opencode.ai 的 TLS 握手（不发 HTTP，成本低）验证出口：
+// ---- 出站通道 ----
+// 优先级：HTTP(S)_PROXY 环境变量（尊重 NO_PROXY）> 本地 Clash 端口探测。
+// 环境变量代理可能是另一台机器（如局域网盒子上的 Clash），localhost 探测根本看不到它。
+// 拿到候选后仍每 30s 做一次到 opencode.ai 的 TLS 握手（不发 HTTP，成本低）验证出口：
 // 代理不通而直连通 → 自动降级直连；代理恢复（连续 2 次可达）再切回，避免来回抖。
 const CLASH_PROBE_PORTS = [7897, 7890, 7891, 1080];
+
+function parseProxyUrl(raw) {
+  if (!raw) return null;
+  try {
+    const u = new URL(String(raw).trim());
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return { host: u.hostname, port: Number(u.port || (u.protocol === "https:" ? 443 : 80)) };
+  } catch { return null; }
+}
+// NO_PROXY 只按域名条目匹配（本地代理场景用不到 CIDR）；"*" 表示全部直连。
+function hostInNoProxy(host) {
+  const raw = process.env.NO_PROXY || process.env.no_proxy || "";
+  if (!raw) return false;
+  for (const part of raw.split(",")) {
+    const e = part.trim().toLowerCase();
+    if (!e) continue;
+    if (e === "*") return true;
+    if (e.includes("/") || e.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(e)) continue;
+    const d = e.replace(/^\./, "");
+    if (host === d || host.endsWith("." + d)) return true;
+  }
+  return false;
+}
+const ENV_PROXY = hostInNoProxy(UPSTREAM_HOST) ? null : parseProxyUrl(
+  process.env.HTTPS_PROXY || process.env.https_proxy ||
+  process.env.HTTP_PROXY || process.env.http_proxy
+);
+const PROXY_SOURCE = ENV_PROXY ? "env" : "local";
+
 let outboundProxy = null;
 let proxyCooldownUntil = 0;
 let probing = false;
@@ -230,7 +324,7 @@ async function refreshOutboundProxy() {
   if (probing || Date.now() < proxyCooldownUntil) return;
   probing = true;
   try {
-    const found = await probeLocalPort();
+    const found = ENV_PROXY || await probeLocalPort();
     const [proxyOk, directOk] = await Promise.all([
       found ? tlsReachable(found) : Promise.resolve(false),
       tlsReachable(null),
@@ -240,28 +334,30 @@ async function refreshOutboundProxy() {
     const prev = outboundProxy ? `${outboundProxy.host}:${outboundProxy.port}` : "direct";
     let next = outboundProxy;
     if (outboundProxy) {
-      // 当前走代理：改端口了就跟过去；出口不可达而直连可用 → 立即降级
+      // 当前走代理：改地址了就跟过去；出口不可达而直连可用 → 立即降级
       if (found && proxyOk) {
-        if (found.port !== outboundProxy.port) next = { host: "127.0.0.1", port: found.port };
+        if (found.host !== outboundProxy.host || found.port !== outboundProxy.port) next = found;
       } else if (directOk) {
         next = null;
       }
-    } else if (found && proxyOk && (firstProbe || proxyOkStreak >= 2)) {
-      // 当前直连：代理连续 2 次可达才切回（首次探测除外），防止机场抖动来回跳
-      next = { host: "127.0.0.1", port: found.port };
+    } else if (found && proxyOk && (firstProbe || PROXY_SOURCE === "env" || proxyOkStreak >= 2)) {
+      // 当前直连：环境变量显式配置的代理可直接切；本地探测的代理连续 2 次可达才切回，
+      // 防止机场抖动来回跳
+      next = found;
     }
     const now = next ? `${next.host}:${next.port}` : "direct";
     outboundProxy = next;
     lastProbeInfo = {
-      at: new Date().toISOString(), port: found ? found.port : null,
+      at: new Date().toISOString(), source: PROXY_SOURCE,
+      candidate: found ? `${found.host}:${found.port}` : null,
       proxyOk, directOk, chosen: now,
     };
     firstProbe = false;
     if (prev !== now) {
-      console.log(`出站通道: ${prev} -> ${now}（Clash ${proxyOk ? "可达" : "不可达"}，直连 ${directOk ? "可达" : "不可达"}）`);
+      console.log(`出站通道: ${prev} -> ${now}（代理 ${proxyOk ? "可达" : "不可达"}，直连 ${directOk ? "可达" : "不可达"}）`);
       clearIdleSockets();
     } else if (!proxyOk && !directOk) {
-      console.log(`出站探测: Clash 与直连均不可达，保持 ${now}`);
+      console.log(`出站探测: 代理与直连均不可达，保持 ${now}`);
     }
   } catch (e) {
     console.error(`出站探测异常: ${e && e.message ? e.message : e}`);
@@ -281,19 +377,33 @@ function dropOutboundProxy(reason) {
   clearIdleSockets();
 }
 
-// 发上游请求（流式）：边收客户端 body 边发上游，同时 tee 一份用于网络抖动重试。
-// 响应头一到就 resolve，响应体由调用方 pipe。网络错误且尚未收到响应头时重发，
-// 最多 3 次；tee 超过 64MB 视为大请求，放弃重试以免内存翻倍。
+// 先读完客户端 body：派生按对话会话需要看完整 messages；本地回环上传很小，
+// 代价可忽略。128MB 上限只用于防止异常请求把内存打满（正常请求不到 1MB）。
+const MAX_BODY_BYTES = 128 * 1024 * 1024;
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error("request body too large"), { statusCode: 413 }));
+        try { req.destroy(); } catch { /* ignore */ }
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+// 发上游请求：响应头一到就 resolve，响应体由调用方 pipe。
+// 网络错误且尚未收到响应头时整包重发，最多 3 次（body 已在内存，重发无需 tee）。
 const MAX_ATTEMPTS = 3;
-const MAX_TEE_BYTES = 64 * 1024 * 1024;
-function sendUpstream(req, upPath, search, method, headers) {
+function sendUpstream(body, upPath, search, method, headers) {
   return new Promise((resolve, reject) => {
     let attempt = 0;
-    let upReq = null;
-    const tee = [];
-    let teeLen = 0;
-    let teeOverflow = false;
-    let clientEnded = false;
     let settled = false;
     const done = (fn, v) => { if (!settled) { settled = true; fn(v); } };
 
@@ -302,45 +412,22 @@ function sendUpstream(req, upPath, search, method, headers) {
       const r = https.request({
         host: UPSTREAM_HOST, port: 443, path: upPath + search, method, headers, agent: upstreamAgent,
       });
-      upReq = r;
-      r.on("response", (upRes) => { req.resume(); done(resolve, upRes); });
-      // 背压：上游写缓冲满了就暂停读客户端，避免大 body 全堆内存
-      r.on("drain", () => { if (!settled) req.resume(); });
+      r.on("response", (upRes) => done(resolve, upRes));
       r.on("error", (err) => {
         if (settled) return;
         const code = err?.code || err?.message || String(err);
         if (outboundProxy && /ECONNREFUSED/.test(String(code))) dropOutboundProxy(String(code));
         const transient = /ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|timeout|EPIPE|socket hang up/i.test(code);
-        if (!transient || attempt >= MAX_ATTEMPTS || teeOverflow) {
+        if (!transient || attempt >= MAX_ATTEMPTS) {
           console.error(`${new Date().toISOString()} 代理请求失败: ${code}`);
           return done(reject, err);
         }
         console.error(`[attempt ${attempt}/${MAX_ATTEMPTS}] ${new Date().toISOString()} 代理请求失败: ${code}`);
         try { r.destroy(); } catch { /* ignore */ }
-        setTimeout(() => {
-          if (settled) return;
-          attach();
-          for (const c of tee) { try { upReq.write(c); } catch { /* ignore */ } }
-          if (clientEnded) upReq.end();
-        }, 300 * attempt);
+        setTimeout(() => { if (!settled) attach(); }, 300 * attempt);
       });
+      try { r.write(body); r.end(); } catch { /* error 事件会兜底 */ }
     };
-
-    req.on("data", (c) => {
-      if (!teeOverflow) {
-        tee.push(c);
-        teeLen += c.length;
-        if (teeLen > MAX_TEE_BYTES) { teeOverflow = true; tee.length = 0; }
-      }
-      if (upReq && !upReq.destroyed && !upReq.writableEnded) {
-        try { if (!upReq.write(c)) req.pause(); } catch { /* ignore */ }
-      }
-    });
-    req.on("end", () => {
-      clientEnded = true;
-      if (upReq && !upReq.destroyed && !upReq.writableEnded) upReq.end();
-    });
-    req.on("error", (err) => done(reject, err));
 
     attach();
   });
@@ -348,7 +435,7 @@ function sendUpstream(req, upPath, search, method, headers) {
 
 // 响应嗅探：统计 TTFB、输出量、上游 usage（prompt/cached/completion/reasoning），
 // 每条请求记一行日志。流式响应边转发边解析，拿不到 usage 时按字符数估算 tok/s。
-function attachUsageLog(upstream, req, pathname, t0, res) {
+function attachUsageLog(upstream, req, pathname, t0, res, sessionInfo) {
   const decoder = new StringDecoder("utf8");
   let sniffBuf = "";
   let ttfb = 0;
@@ -413,7 +500,8 @@ function attachUsageLog(upstream, req, pathname, t0, res) {
     if (reason) parts.push(`reason=${reason}`);
     if (tps) parts.push(tps);
     if (aborted) parts.push("(client-abort)");
-    parts.push(outboundProxy ? `via=clash:${outboundProxy.port}` : "via=direct");
+    if (sessionInfo) parts.push(`ses=${sessionInfo.src}:${String(sessionInfo.id).slice(-6)}`);
+    parts.push(outboundProxy ? `via=proxy:${outboundProxy.port}` : "via=direct");
     logLine(parts.join(" "));
   };
 
@@ -429,7 +517,8 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true,
       session: FALLBACK_SESSION,
-      outbound: outboundProxy ? `clash:${outboundProxy.port}` : "direct",
+      sessionStrategy: String((loadConfig().opencode || {}).sessionStrategy || "conversation"),
+      outbound: outboundProxy ? `${PROXY_SOURCE}:${outboundProxy.host}:${outboundProxy.port}` : "direct",
       lastProbe: lastProbeInfo,
     }));
     return;
@@ -452,8 +541,9 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 每请求读一次 Key：config.json 里的 Key 换了立即生效，不用重启
-    const apiKey = loadApiKey();
+    // 每请求读一次配置：Key / 会话策略改完立即生效，不用重启
+    const cfg = loadConfig();
+    const apiKey = loadApiKey(cfg);
     if (!apiKey) {
       res.writeHead(503, { "content-type": "application/json" });
       res.end(JSON.stringify({
@@ -462,29 +552,28 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 会话 ID：客户端自带则沿用，否则用稳定的回退值
-    const session =
+    const body = await readBody(req);
+
+    // 会话 ID：显式配置 > 客户端头 > 按对话派生（config.opencode.sessionStrategy="fixed" 可关）
+    const headerSession =
       req.headers["x-opencode-session"] ||
       req.headers["x-qoder-session-id"] ||
-      req.headers["x-session-id"] ||
-      FALLBACK_SESSION;
+      req.headers["x-session-id"];
+    const sessionInfo = deriveSession(cfg, body, headerSession);
 
     const headers = {
       "authorization": `Bearer ${apiKey}`,
-      "x-opencode-session": String(session),
+      "x-opencode-session": String(sessionInfo.id),
       "user-agent": "qoder-opencode-go-proxy/1.0",
       "accept": req.headers["accept"] || "application/json",
+      "content-length": String(body.length),
     };
-    // 请求体不缓冲：直接沿用客户端的 content-type / content-length，
-    // body 由 sendUpstream 边收边发。客户端没给 content-length（chunked）时
-    // 交给 Node 自动分块，上游按 chunked 接收。
     if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
-    if (req.headers["content-length"]) headers["content-length"] = req.headers["content-length"];
 
     // 网络层偶发抖动（直连或经代理皆可能）由 sendUpstream 内部重试，
     // 最多 3 次、递增间隔，拿到响应头即视为成功。HTTP 4xx/5xx 不属于网络错误，不重试。
     const t0 = Date.now();
-    const upstream = await sendUpstream(req, upPath, incoming.search, req.method, headers);
+    const upstream = await sendUpstream(body, upPath, incoming.search, req.method, headers);
 
     // 透传状态码与安全响应头（node:https 的 headers 是普通对象）
     const resHeaders = {};
@@ -492,7 +581,7 @@ const server = http.createServer(async (req, res) => {
       if (!HOP_HEADERS.has(k.toLowerCase())) resHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
     }
     res.writeHead(upstream.statusCode || 502, resHeaders);
-    attachUsageLog(upstream, req, incoming.pathname, t0, res);
+    attachUsageLog(upstream, req, incoming.pathname, t0, res, sessionInfo);
 
     // 流式转发（兼容 SSE 流式输出；客户端断开时 pipe 自动清理）。
     // 响应流中途断开时主动销毁客户端连接，避免 res 永远挂着。
@@ -502,7 +591,7 @@ const server = http.createServer(async (req, res) => {
     const code = err?.code || err?.message || String(err);
     console.error(`${new Date().toISOString()} 代理请求失败: ${code}`);
     if (!res.headersSent) {
-      res.writeHead(502, { "content-type": "application/json" });
+      res.writeHead(err?.statusCode || 502, { "content-type": "application/json" });
     }
     res.end(JSON.stringify({ error: String(err?.message || err) }));
   }
@@ -510,7 +599,10 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`OpenCode Go 代理已启动: http://${HOST}:${PORT}`);
-  console.log(`会话 ID: ${FALLBACK_SESSION}`);
+  console.log(`会话兜底 ID: ${FALLBACK_SESSION}`);
+  console.log(ENV_PROXY
+    ? `出站代理(环境变量): ${ENV_PROXY.host}:${ENV_PROXY.port}`
+    : "出站代理: 未配置 HTTP(S)_PROXY，自动探测本机 Clash 端口");
   console.log("Qoder Base URL 请填: http://127.0.0.1:" + PORT + "/v1");
 });
 
