@@ -60,9 +60,21 @@ function loadApiKey() {
   return null;
 }
 
-// 稳定会话 ID：优先环境变量，其次客户端带来的头，最后进程内生成（重启会变）
-const FALLBACK_SESSION =
-  process.env.OPENCODE_SESSION_ID || `ses_qoder_desktop_${randomUUID()}`;
+// 稳定会话 ID：优先环境变量；否则读写项目目录下的 .opencode-session 文件。
+// 这样无论 launchd 拉起还是手动 node 启动，重启后 ID 都不变——上游按 session
+// 做的前缀缓存（cached_tokens）能持续命中，长对话不会每轮重新 prefill 整个上下文。
+const SESSION_FILE = pathmod.join(__dirname, ".opencode-session");
+const FALLBACK_SESSION = (() => {
+  const fromEnv = String(process.env.OPENCODE_SESSION_ID || "").trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const saved = fs.readFileSync(SESSION_FILE, "utf8").trim();
+    if (/^ses_[A-Za-z0-9_-]{8,}$/.test(saved)) return saved;
+  } catch { /* 首次运行没有文件 */ }
+  const created = `ses_qoder_desktop_${randomUUID()}`;
+  try { fs.writeFileSync(SESSION_FILE, created + "\n", { mode: 0o600 }); } catch { /* 目录只读时退回随机值 */ }
+  return created;
+})();
 
 // 不转发的 hop-by-hop 及由传输层重新生成的头
 const HOP_HEADERS = new Set([
@@ -71,84 +83,245 @@ const HOP_HEADERS = new Set([
   "content-length", "content-encoding", "host",
 ]);
 
-// ---- 出站通道：自动探测本地 Clash 系端口（跨设备通用，零配置）----
-// 开着 Clash 就走 Clash，没开直连；Clash 中途被关在请求失败时立即降级直连（60s 后重新探测）。
-// 用 node:https + 手写 CONNECT 隧道实现，不依赖 fetch/环境代理变量。
+// ---- 上游连接复用 ----
+// 直连和 Clash 隧道统一走一个 keep-alive agent：同一 host 的 TLS 连接复用，
+// 不再每个请求都重新 CONNECT + 握手（走 Clash 时每次握手 0.8~3s，是体感卡的主因之一）。
+// createConnection 在真正建连时读当前 outboundProxy，路径切换只影响新连接；
+// 切换时清掉空闲池，避免复用已失效的旧路径 socket。
+class UpstreamAgent extends https.Agent {
+  constructor(opts = {}) {
+    super({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 16, maxFreeSockets: 8, ...opts });
+  }
+  createConnection(options, cb) {
+    const proxy = outboundProxy;
+    if (!proxy) {
+      const sock = tls.connect({
+        host: options.host, port: options.port || 443,
+        servername: options.host, rejectUnauthorized: false,
+      });
+      sock.once("secureConnect", () => cb(null, sock));
+      sock.once("error", cb);
+      return;
+    }
+    const target = `${options.host}:${options.port || 443}`;
+    const connectReq = http.request({
+      host: proxy.host, port: proxy.port, method: "CONNECT", path: target,
+      headers: { Host: target },
+    });
+    connectReq.on("connect", (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        cb(new Error(`upstream CONNECT ${res.statusCode}`));
+        return;
+      }
+      const tlsSock = tls.connect({ socket, servername: options.host, rejectUnauthorized: false });
+      tlsSock.once("secureConnect", () => cb(null, tlsSock));
+      tlsSock.once("error", cb);
+    });
+    connectReq.on("error", cb);
+    connectReq.end();
+  }
+}
+const upstreamAgent = new UpstreamAgent();
+function clearIdleSockets() {
+  const free = upstreamAgent.freeSockets || {};
+  for (const name of Object.keys(free)) {
+    for (const s of free[name]) { try { s.destroy(); } catch { /* ignore */ } }
+    delete free[name];
+  }
+}
+
+// ---- 出站通道：本地 Clash 端口探测 + 真实可达性验证（跨设备通用，零配置）----
+// 只看端口通不通不够：机场节点全挂时 Clash 进程还在、端口照样通，请求会一直撞死路。
+// 所以每 30s 额外做一次到 opencode.ai 的 TLS 握手（不发 HTTP，成本低）验证出口：
+// 代理不通而直连通 → 自动降级直连；代理恢复（连续 2 次可达）再切回，避免来回抖。
 const CLASH_PROBE_PORTS = [7897, 7890, 7891, 1080];
 let outboundProxy = null;
 let proxyCooldownUntil = 0;
-function probeLocalProxy(cb) {
-  let i = 0;
-  const next = () => {
-    if (i >= CLASH_PROBE_PORTS.length) return cb(null);
-    const port = CLASH_PROBE_PORTS[i++];
-    const s = net.connect({ host: "127.0.0.1", port });
+let probing = false;
+let proxyOkStreak = 0;
+let firstProbe = true;
+let lastProbeInfo = null;
+
+function probeLocalPort() {
+  return new Promise((resolve) => {
+    let i = 0;
+    const next = () => {
+      if (i >= CLASH_PROBE_PORTS.length) return resolve(null);
+      const port = CLASH_PROBE_PORTS[i++];
+      const s = net.connect({ host: "127.0.0.1", port });
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        s.destroy();
+        if (ok) resolve({ host: "127.0.0.1", port }); else next();
+      };
+      s.once("connect", () => finish(true));
+      s.once("error", () => finish(false));
+      const t = setTimeout(() => finish(false), 600);
+      if (t.unref) t.unref();
+    };
+    next();
+  });
+}
+
+// 到 opencode.ai:443 的 TLS 握手（不发 HTTP），完成即代表链路真的通。
+// throughProxy 为空则直连；机场挂掉时 CONNECT/握手会失败或超时。
+function tlsReachable(throughProxy, timeoutMs = 6000) {
+  return new Promise((resolve) => {
     let settled = false;
-    const finish = (ok) => {
+    let sock = null;
+    let connectReq = null;
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    if (timer.unref) timer.unref();
+    function finish(ok) {
       if (settled) return;
       settled = true;
-      s.destroy();
-      if (ok) cb({ host: "127.0.0.1", port }); else next();
-    };
-    s.once("connect", () => finish(true));
-    s.once("error", () => finish(false));
-    const t = setTimeout(() => finish(false), 600);
-    if (t.unref) t.unref();
-  };
-  next();
-}
-function refreshOutboundProxy() {
-  if (Date.now() < proxyCooldownUntil) return;
-  probeLocalProxy((found) => {
-    const prev = outboundProxy ? `${outboundProxy.host}:${outboundProxy.port}` : "direct";
-    const now = found ? `${found.host}:${found.port}` : "direct";
-    outboundProxy = found;
-    if (prev !== now) console.log(`出站通道: ${prev} -> ${now}`);
+      clearTimeout(timer);
+      try { if (sock) sock.destroy(); } catch { /* ignore */ }
+      try { if (connectReq) connectReq.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    }
+    if (!throughProxy) {
+      sock = tls.connect({
+        host: UPSTREAM_HOST, port: 443, servername: UPSTREAM_HOST, rejectUnauthorized: false,
+      }, () => finish(true));
+      sock.once("error", () => finish(false));
+      return;
+    }
+    const target = `${UPSTREAM_HOST}:443`;
+    connectReq = http.request({
+      host: throughProxy.host, port: throughProxy.port, method: "CONNECT", path: target,
+      headers: { Host: target },
+    });
+    connectReq.on("connect", (res, socket) => {
+      if (res.statusCode !== 200) { socket.destroy(); finish(false); return; }
+      sock = tls.connect({ socket, servername: UPSTREAM_HOST, rejectUnauthorized: false }, () => finish(true));
+      sock.once("error", () => finish(false));
+    });
+    connectReq.on("error", () => finish(false));
+    connectReq.end();
   });
+}
+
+async function refreshOutboundProxy() {
+  if (probing || Date.now() < proxyCooldownUntil) return;
+  probing = true;
+  try {
+    const found = await probeLocalPort();
+    const [proxyOk, directOk] = await Promise.all([
+      found ? tlsReachable(found) : Promise.resolve(false),
+      tlsReachable(null),
+    ]);
+    if (proxyOk) proxyOkStreak++; else proxyOkStreak = 0;
+
+    const prev = outboundProxy ? `${outboundProxy.host}:${outboundProxy.port}` : "direct";
+    let next = outboundProxy;
+    if (outboundProxy) {
+      // 当前走代理：改端口了就跟过去；出口不可达而直连可用 → 立即降级
+      if (found && proxyOk) {
+        if (found.port !== outboundProxy.port) next = { host: "127.0.0.1", port: found.port };
+      } else if (directOk) {
+        next = null;
+      }
+    } else if (found && proxyOk && (firstProbe || proxyOkStreak >= 2)) {
+      // 当前直连：代理连续 2 次可达才切回（首次探测除外），防止机场抖动来回跳
+      next = { host: "127.0.0.1", port: found.port };
+    }
+    const now = next ? `${next.host}:${next.port}` : "direct";
+    outboundProxy = next;
+    lastProbeInfo = {
+      at: new Date().toISOString(), port: found ? found.port : null,
+      proxyOk, directOk, chosen: now,
+    };
+    firstProbe = false;
+    if (prev !== now) {
+      console.log(`出站通道: ${prev} -> ${now}（Clash ${proxyOk ? "可达" : "不可达"}，直连 ${directOk ? "可达" : "不可达"}）`);
+      clearIdleSockets();
+    } else if (!proxyOk && !directOk) {
+      console.log(`出站探测: Clash 与直连均不可达，保持 ${now}`);
+    }
+  } catch (e) {
+    console.error(`出站探测异常: ${e && e.message ? e.message : e}`);
+  } finally {
+    probing = false;
+  }
 }
 refreshOutboundProxy();
 setInterval(refreshOutboundProxy, 30000).unref();
+
 function dropOutboundProxy(reason) {
   if (!outboundProxy) return;
   console.log(`本地代理 ${outboundProxy.host}:${outboundProxy.port} 失联(${reason})，降级直连，60s 后重新探测`);
   proxyCooldownUntil = Date.now() + 60000;
   outboundProxy = null;
+  proxyOkStreak = 0;
+  clearIdleSockets();
 }
 
-// 直连用的 keep-alive agent；代理路径每请求新建 CONNECT 隧道（频率低，简单可靠）
-const directAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 16 });
-
-// 发上游请求：outboundProxy 存在则先 CONNECT 隧道再 TLS，否则直连。
-// 返回 IncomingMessage 响应流，由调用方透传；node:https 默认不跟随重定向。
-function requestUpstream(pathAndSearch, method, headers, body) {
+// 发上游请求（流式）：边收客户端 body 边发上游，同时 tee 一份用于网络抖动重试。
+// 响应头一到就 resolve，响应体由调用方 pipe。网络错误且尚未收到响应头时重发，
+// 最多 3 次；tee 超过 64MB 视为大请求，放弃重试以免内存翻倍。
+const MAX_ATTEMPTS = 3;
+const MAX_TEE_BYTES = 64 * 1024 * 1024;
+function sendUpstream(req, upPath, search, method, headers) {
   return new Promise((resolve, reject) => {
-    const doReq = (socket) => {
-      const opts = {
-        host: UPSTREAM_HOST, port: 443, path: pathAndSearch, method, headers,
-        ...(socket ? { createConnection: () => socket } : { agent: directAgent }),
-      };
-      const r = https.request(opts, resolve);
-      r.on("error", reject);
-      r.end(body);
+    let attempt = 0;
+    let upReq = null;
+    const tee = [];
+    let teeLen = 0;
+    let teeOverflow = false;
+    let clientEnded = false;
+    let settled = false;
+    const done = (fn, v) => { if (!settled) { settled = true; fn(v); } };
+
+    const attach = () => {
+      attempt++;
+      const r = https.request({
+        host: UPSTREAM_HOST, port: 443, path: upPath + search, method, headers, agent: upstreamAgent,
+      });
+      upReq = r;
+      r.on("response", (upRes) => { req.resume(); done(resolve, upRes); });
+      // 背压：上游写缓冲满了就暂停读客户端，避免大 body 全堆内存
+      r.on("drain", () => { if (!settled) req.resume(); });
+      r.on("error", (err) => {
+        if (settled) return;
+        const code = err?.code || err?.message || String(err);
+        if (outboundProxy && /ECONNREFUSED/.test(String(code))) dropOutboundProxy(String(code));
+        const transient = /ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|timeout|EPIPE|socket hang up/i.test(code);
+        if (!transient || attempt >= MAX_ATTEMPTS || teeOverflow) {
+          console.error(`${new Date().toISOString()} 代理请求失败: ${code}`);
+          return done(reject, err);
+        }
+        console.error(`[attempt ${attempt}/${MAX_ATTEMPTS}] ${new Date().toISOString()} 代理请求失败: ${code}`);
+        try { r.destroy(); } catch { /* ignore */ }
+        setTimeout(() => {
+          if (settled) return;
+          attach();
+          for (const c of tee) { try { upReq.write(c); } catch { /* ignore */ } }
+          if (clientEnded) upReq.end();
+        }, 300 * attempt);
+      });
     };
-    if (!outboundProxy) return doReq(null);
-    const target = `${UPSTREAM_HOST}:443`;
-    const connectReq = http.request({
-      host: outboundProxy.host, port: outboundProxy.port, method: "CONNECT", path: target,
-      headers: { Host: target },
-    });
-    connectReq.on("connect", (cres, socket) => {
-      if (cres.statusCode !== 200) {
-        socket.destroy();
-        reject(Object.assign(new Error(`upstream CONNECT ${cres.statusCode}`), { code: "ECONNREFUSED" }));
-        return;
+
+    req.on("data", (c) => {
+      if (!teeOverflow) {
+        tee.push(c);
+        teeLen += c.length;
+        if (teeLen > MAX_TEE_BYTES) { teeOverflow = true; tee.length = 0; }
       }
-      const tlsSock = tls.connect({ socket, servername: UPSTREAM_HOST, rejectUnauthorized: false });
-      tlsSock.once("secureConnect", () => doReq(tlsSock));
-      tlsSock.once("error", reject);
+      if (upReq && !upReq.destroyed && !upReq.writableEnded) {
+        try { if (!upReq.write(c)) req.pause(); } catch { /* ignore */ }
+      }
     });
-    connectReq.on("error", reject);
-    connectReq.end();
+    req.on("end", () => {
+      clientEnded = true;
+      if (upReq && !upReq.destroyed && !upReq.writableEnded) upReq.end();
+    });
+    req.on("error", (err) => done(reject, err));
+
+    attach();
   });
 }
 
@@ -156,16 +329,16 @@ const server = http.createServer(async (req, res) => {
   // 健康检查，不调用上游
   if (req.method === "GET" && req.url === "/health") {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, session: FALLBACK_SESSION }));
+    res.end(JSON.stringify({
+      ok: true,
+      session: FALLBACK_SESSION,
+      outbound: outboundProxy ? `clash:${outboundProxy.port}` : "direct",
+      lastProbe: lastProbeInfo,
+    }));
     return;
   }
 
   try {
-    // 读取请求体
-    const chunks = [];
-    for await (const chunk of req) chunks.push(chunk);
-    const body = chunks.length ? Buffer.concat(chunks) : undefined;
-
     // 路径映射：
     //   /v1/models            → /inference/go/v1/models
     //   /v1/chat/completions  → /inference/go/openai/v1/chat/completions
@@ -205,31 +378,15 @@ const server = http.createServer(async (req, res) => {
       "user-agent": "qoder-opencode-go-proxy/1.0",
       "accept": req.headers["accept"] || "application/json",
     };
-    if (body) {
-      headers["content-type"] = req.headers["content-type"] || "application/json";
-      headers["content-length"] = body.length;
-    }
+    // 请求体不缓冲：直接沿用客户端的 content-type / content-length，
+    // body 由 sendUpstream 边收边发。客户端没给 content-length（chunked）时
+    // 交给 Node 自动分块，上游按 chunked 接收。
+    if (req.headers["content-type"]) headers["content-type"] = req.headers["content-type"];
+    if (req.headers["content-length"]) headers["content-length"] = req.headers["content-length"];
 
-    // 网络层偶发抖动（直连或经代理皆可能）自动重试，最多 3 次、递增间隔，
-    // 拿到响应头即视为成功。HTTP 4xx/5xx 不属于网络错误，不重试。
-    let upstream;
-    const MAX_ATTEMPTS = 3;
-    for (let attempt = 1; ; attempt++) {
-      try {
-        upstream = await requestUpstream(upPath + incoming.search, req.method, headers, body);
-        break;
-      } catch (err) {
-        const code = err?.code || err?.message || String(err);
-        // 走着本地代理时连不上代理（Clash 被关）→ 立即降级直连，下次重试走直连路径
-        if (outboundProxy && /ECONNREFUSED/.test(String(code))) dropOutboundProxy(String(code));
-        console.error(
-          `[attempt ${attempt}/${MAX_ATTEMPTS}] ${new Date().toISOString()} 代理请求失败: ${code}`
-        );
-        const transient = /ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|timeout/i.test(code);
-        if (!transient || attempt >= MAX_ATTEMPTS) throw err;
-        await new Promise((r) => setTimeout(r, 300 * attempt));
-      }
-    }
+    // 网络层偶发抖动（直连或经代理皆可能）由 sendUpstream 内部重试，
+    // 最多 3 次、递增间隔，拿到响应头即视为成功。HTTP 4xx/5xx 不属于网络错误，不重试。
+    const upstream = await sendUpstream(req, upPath, incoming.search, req.method, headers);
 
     // 透传状态码与安全响应头（node:https 的 headers 是普通对象）
     const resHeaders = {};
@@ -238,7 +395,9 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(upstream.statusCode || 502, resHeaders);
 
-    // 流式转发（兼容 SSE 流式输出；客户端断开时 pipe 自动清理）
+    // 流式转发（兼容 SSE 流式输出；客户端断开时 pipe 自动清理）。
+    // 响应流中途断开时主动销毁客户端连接，避免 res 永远挂着。
+    upstream.on("error", () => { try { res.destroy(); } catch { /* ignore */ } });
     upstream.pipe(res);
   } catch (err) {
     const code = err?.code || err?.message || String(err);

@@ -30,6 +30,9 @@
 # 含明文 apiKey，绝不入库
 /qoder-proxy/config.json
 
+# 固定会话 ID（本机运行物，重启复用同一 ID 以命中上游提示词缓存）
+/qoder-proxy/.opencode-session
+
 # 证书：运行时代生成。私钥泄漏等于任何人都能伪造任意站点，证书本身对本机以外也无意义
 /qoder-proxy/ca.crt
 /qoder-proxy/ca.key
