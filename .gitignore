@@ -26,6 +26,8 @@
 /qoder-proxy/bodies/
 /qoder-proxy/proxy.log
 /qoder-proxy/proxy.log.*
+/qoder-proxy/opencode-proxy.log
+/qoder-proxy/opencode-proxy.log.*
 
 # 含明文 apiKey，绝不入库
 /qoder-proxy/config.json

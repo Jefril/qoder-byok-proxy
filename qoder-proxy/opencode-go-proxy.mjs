@@ -25,6 +25,7 @@ import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 import fs from "node:fs";
 import pathmod from "node:path";
 import { fileURLToPath } from "node:url";
@@ -129,6 +130,26 @@ function clearIdleSockets() {
     for (const s of free[name]) { try { s.destroy(); } catch { /* ignore */ } }
     delete free[name];
   }
+}
+
+// ---- 请求日志：独立文件 + 5MB 轮转 ----
+// 不写 stdout：launchd 的 out.log 没人轮转，会无限增长。这里自己封顶，
+// 超过 5MB 就把旧文件改名成 .1（覆盖上一份），日常几百 KB，不会溢出。
+const LOG_FILE = pathmod.join(__dirname, "opencode-proxy.log");
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+let logBytes = 0;
+try { logBytes = fs.statSync(LOG_FILE).size; } catch { /* 首次运行没有文件 */ }
+function logLine(line) {
+  const text = line + "\n";
+  try {
+    const bytes = Buffer.byteLength(text);
+    if (logBytes > 0 && logBytes + bytes > LOG_MAX_BYTES) {
+      try { fs.renameSync(LOG_FILE, LOG_FILE + ".1"); } catch { /* ignore */ }
+      logBytes = 0;
+    }
+    fs.appendFileSync(LOG_FILE, text);
+    logBytes += bytes;
+  } catch { /* 写日志失败不影响请求 */ }
 }
 
 // ---- 出站通道：本地 Clash 端口探测 + 真实可达性验证（跨设备通用，零配置）----
@@ -325,6 +346,82 @@ function sendUpstream(req, upPath, search, method, headers) {
   });
 }
 
+// 响应嗅探：统计 TTFB、输出量、上游 usage（prompt/cached/completion/reasoning），
+// 每条请求记一行日志。流式响应边转发边解析，拿不到 usage 时按字符数估算 tok/s。
+function attachUsageLog(upstream, req, pathname, t0, res) {
+  const decoder = new StringDecoder("utf8");
+  let sniffBuf = "";
+  let ttfb = 0;
+  let outChars = 0;
+  let usage = null;
+  let logged = false;
+  const sse = /text\/event-stream/i.test(String(upstream.headers["content-type"] || ""));
+
+  upstream.on("data", (chunk) => {
+    if (!ttfb) ttfb = Date.now() - t0;
+    sniffBuf += decoder.write(chunk);
+    if (!sse) {
+      if (sniffBuf.length > 2 * 1024 * 1024) sniffBuf = ""; // 超大非流式响应不再积累
+      return;
+    }
+    let idx;
+    while ((idx = sniffBuf.indexOf("\n\n")) >= 0) {
+      const ev = sniffBuf.slice(0, idx);
+      sniffBuf = sniffBuf.slice(idx + 2);
+      const line = ev.split("\n").find((l) => l.startsWith("data:"));
+      if (!line) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === "[DONE]") continue;
+      try {
+        const j = JSON.parse(data);
+        if (j.usage) usage = j.usage;
+        const d = j.choices && j.choices[0] && j.choices[0].delta;
+        if (d) {
+          if (d.content) outChars += String(d.content).length;
+          if (d.reasoning_content) outChars += String(d.reasoning_content).length;
+        }
+      } catch { /* 半截 JSON，跳过 */ }
+    }
+    if (sniffBuf.length > 200000) sniffBuf = sniffBuf.slice(-20000); // 防异常堆积
+  });
+
+  const emit = (aborted) => {
+    if (logged) return;
+    logged = true;
+    const ms = Date.now() - t0;
+    if (!usage && !sse && sniffBuf) {
+      try { usage = JSON.parse(sniffBuf).usage || null; } catch { /* ignore */ }
+    }
+    const pt = usage && usage.prompt_tokens != null ? usage.prompt_tokens : null;
+    const out = usage && usage.completion_tokens != null ? usage.completion_tokens : null;
+    const cached = usage && usage.prompt_tokens_details ? usage.prompt_tokens_details.cached_tokens : null;
+    const reason = usage && usage.completion_tokens_details ? usage.completion_tokens_details.reasoning_tokens : null;
+    const genMs = ttfb ? Math.max(ms - ttfb, 1) : 0;
+    let tps = "";
+    if (out != null && genMs > 300) tps = `${(out / (genMs / 1000)).toFixed(1)} tok/s`;
+    else if (out == null && outChars > 0 && genMs > 300) tps = `~${(outChars / 1.5 / (genMs / 1000)).toFixed(1)} tok/s`;
+    const parts = [
+      new Date().toISOString(),
+      `${req.method} ${pathname}`,
+      String(upstream.statusCode || 0),
+      `${ms}ms`,
+      ttfb ? `ttfb=${ttfb}ms` : "ttfb=-",
+    ];
+    if (pt != null) parts.push(`prompt=${pt}`);
+    if (cached != null && pt) parts.push(`cached=${cached}(${Math.round((cached * 100) / pt)}%)`);
+    if (out != null) parts.push(`out=${out}`);
+    if (reason) parts.push(`reason=${reason}`);
+    if (tps) parts.push(tps);
+    if (aborted) parts.push("(client-abort)");
+    parts.push(outboundProxy ? `via=clash:${outboundProxy.port}` : "via=direct");
+    logLine(parts.join(" "));
+  };
+
+  upstream.on("end", () => emit(false));
+  upstream.on("error", () => emit(true));
+  res.on("close", () => { if (!res.writableEnded) emit(true); });
+}
+
 const server = http.createServer(async (req, res) => {
   // 健康检查，不调用上游
   if (req.method === "GET" && req.url === "/health") {
@@ -386,6 +483,7 @@ const server = http.createServer(async (req, res) => {
 
     // 网络层偶发抖动（直连或经代理皆可能）由 sendUpstream 内部重试，
     // 最多 3 次、递增间隔，拿到响应头即视为成功。HTTP 4xx/5xx 不属于网络错误，不重试。
+    const t0 = Date.now();
     const upstream = await sendUpstream(req, upPath, incoming.search, req.method, headers);
 
     // 透传状态码与安全响应头（node:https 的 headers 是普通对象）
@@ -394,6 +492,7 @@ const server = http.createServer(async (req, res) => {
       if (!HOP_HEADERS.has(k.toLowerCase())) resHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
     }
     res.writeHead(upstream.statusCode || 502, resHeaders);
+    attachUsageLog(upstream, req, incoming.pathname, t0, res);
 
     // 流式转发（兼容 SSE 流式输出；客户端断开时 pipe 自动清理）。
     // 响应流中途断开时主动销毁客户端连接，避免 res 永远挂着。
