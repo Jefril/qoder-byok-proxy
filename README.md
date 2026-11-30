@@ -14,7 +14,7 @@
 |---|---|---|
 | **代理** | `qoder-proxy/proxy.js` → `127.0.0.1:8788` | 用本地 CA 接管 Qoder 发往 `api3.qoder.sh` 的聊天请求，解码后改写成 OpenAI 格式转发到你配的上游；非自定义请求原样隧道回官方 |
 | **控制台** | `qoder-proxy/admin.js` → `http://127.0.0.1:3426` | 网页界面：配上游、切模型、开关补丁、看请求日志、信任证书 |
-| **补丁** | `scripts/experts-patch.js` + `scripts/patch-qoder-*.ps1` | 8 条针对 bundle 的定点修改，解除随版本变化的门控，让自定义模型出现在模型选择器里 |
+| **补丁** | `scripts/apply-patches.js`（内部调 `experts-patch.js`） | 针对 bundle 的定点修改（byok 6 条 + experts 8 条 + baseurl/merge/live/校验和），解除随版本变化的门控，让自定义模型出现在模型选择器里 |
 
 请求链路：
 
@@ -70,18 +70,14 @@ cp qoder-proxy/config.example.json qoder-proxy/config.json
 qoder-byok-proxy/            ← clone 下来的目录名（本机这份叫 qoder-byok/）
 ├─ start.cmd / start.ps1     一键启动/停止/查状态（Windows）← 日常只需要双击这个
 ├─ start.sh                  同上（macOS）
-├─ apply-all.ps1             提权打补丁（Windows，7 步流水线）
-├─ apply-all.sh              打补丁（macOS，无需提权，内部跑 scripts/apply-patches.js）
-├─ revert-all.ps1            提权回滚到官方状态（Windows）
-├─ revert-all.sh             回滚（macOS，内部跑 scripts/revert-patches.js）
-├─ scripts/                  补丁与模型同步脚本（不直接运行，由 apply-all / 控制台调用）
+├─ apply-all.sh              打补丁入口（macOS，无需提权，内部跑 scripts/apply-patches.js）
+├─ revert-all.sh             回滚入口（macOS，内部跑 scripts/revert-patches.js）
+├─ scripts/                  补丁与模型同步脚本（不直接运行，由控制台 / sh 入口调用）
 │  ├─ qoder-paths.js         跨平台路径与安装目录解析（Windows / macOS 共用）
-│  ├─ experts-patch.js       8 条 bundle 补丁
-│  ├─ apply-patches.js       补丁流水线（跨平台，取代 Windows 版 7 个 ps1 的执行体）
-│  ├─ revert-patches.js      全量回滚（跨平台）
-│  ├─ sync-model.js          把模型能力写进 Qoder 的 sqlite 模型记录（跨平台）
-│  ├─ patch-qoder-*.ps1      老一代补丁（Windows 保留；macOS 走 apply-patches.js）
-│  └─ fix-qoder-checksums.ps1  修 product.json / featureFlags.json 的校验和
+│  ├─ experts-patch.js       experts 8 条 bundle 补丁
+│  ├─ apply-patches.js       补丁流水线（跨平台统一入口，Windows 控制台的「应用补丁」也走它）
+│  ├─ revert-patches.js      全量回滚（跨平台，Windows 控制台的「全部回滚」也走它）
+│  └─ sync-model.js          把模型能力写进 Qoder 的 sqlite 模型记录（跨平台）
 └─ qoder-proxy/              代理 + 控制台 + 文档
    ├─ README.md              ★ 详细文档（配置字段、补丁清单、踩坑记录、排障）
    ├─ config.example.json    配置模板
@@ -92,7 +88,8 @@ qoder-byok-proxy/            ← clone 下来的目录名（本机这份叫 qode
 ## 三条必须知道的限制
 
 1. **服务不会自启** —— 重启/注销后要手动双击 `start.cmd`。忘了起服务时，IDE 会报「连不上代理」或「没有模型」。
-2. **Qoder 更新会冲掉所有补丁** —— 升级后重跑 `apply-all.ps1` 即可。
+2. **Qoder 更新会冲掉所有补丁** —— 升级后在控制台点「应用补丁」，或管理员运行
+   `node scripts\apply-patches.js --root "<安装目录>"` 即可（幂等，已应用的部分自动跳过）。
 3. **同一时刻只有一个自定义模型在线** —— 模型记录里只写一条，切换上游会覆盖它。
 
 ## 已验证环境

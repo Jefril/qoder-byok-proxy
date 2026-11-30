@@ -130,8 +130,18 @@ const sqlLit = (v) => String(v).replace(/'/g, "''");
     };
   }
 
-  const json = JSON.stringify([record]);
   const sqlite = process.env.SQLITE3 || 'sqlite3';
+  // 保留其它自定义模型，只替换当前 recordId；否则同步一次会清掉用户已有模型
+  let records = [];
+  const rr = spawnSync(sqlite, [DB, "SELECT value FROM ItemTable WHERE key='aicoding.customModels';"], { encoding: 'utf8', timeout: 30000 });
+  if (rr.status === 0) {
+    try {
+      const parsed = JSON.parse((rr.stdout || '').trim() || '[]');
+      if (Array.isArray(parsed)) records = parsed;
+    } catch { /* ignore invalid cache */ }
+  }
+  records = records.filter((x) => !x || x.id !== ID).concat(record);
+  const json = JSON.stringify(records);
   const sql = `UPDATE ItemTable SET value = CAST('${sqlLit(json)}' AS TEXT) WHERE key='aicoding.customModels';`;
   const r = spawnSync(sqlite, [DB, sql], { encoding: 'utf8', timeout: 30000 });
   if (r.status !== 0) {

@@ -382,8 +382,8 @@ function patchStatus() {
   // 用正则而不是固定字符串：产物里的对象名随构建变化（Q / Y 都见过）。
   const experts = bundleMarkers(bundleAw(), [/useMemo\)\(\(\)=>!1,\[\w+\.userPlan,\w+\.userInfo,\w+\]\)/]);
   const live = bundleMarkers(bundleWb(), ['_lm=this;setInterval']);
-  // P12：RepoWiki 商业门控被去掉
-  const repowiki = bundleMarkers(bundleWb(), ['shouldShowCommercialMessage(t,e){return!1;']);
+  // P12：RepoWiki 商业门控被去掉。参数名随构建变化（t,e / i,e 都见过），必须用正则
+  const repowiki = bundleMarkers(bundleWb(), [/static shouldShowCommercialMessage\(\w+,\w+\)\{return!1;/]);
   // 每条补丁的独立开关（config.json 的 patches 字段；未配置=启用）
   let toggles = {};
   try { toggles = loadConfig().patches || {}; } catch { toggles = {}; }
@@ -1110,6 +1110,32 @@ const server = http.createServer(async (req, res) => {
       return send(200, { ok: true, patches: cfg.patches });
     }
 
+    // 提权跑一条 PowerShell 命令（Windows 专用）。inner 全文走 -EncodedCommand 传输，
+    // 免掉 JS 模板串 → PS -ArgumentList → 内层命令三层引号嵌套的转义地狱。
+    const runElevatedPs = (inner) => {
+      const b64 = Buffer.from(inner, 'utf16le').toString('base64');
+      // 必须等这个「启动器」powershell 跑完，提权进程才真的会被拉起来。
+      // 以前用 spawn(detached + stdio:'ignore') 发完就 unref，结果提权命令
+      // 根本没有执行 —— 界面上点「应用补丁」永远没反应，也不报错。
+      try {
+        spawnSync('powershell.exe', ['-NoProfile', '-Command',
+          `Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','${b64}'`],
+          { encoding: 'utf8', timeout: 20000, windowsHide: true });
+      } catch { /* 提权被拒也继续，日志里能看到 */ }
+    };
+    // 提权跑一个 Node 脚本，stdout/stderr 落到仓库根的日志文件（状态轮询接口读的就是它）。
+    // 先关 Qoder 再干活：bundle 被运行中的 IDE 锁着会写入失败。Out-File -Encoding utf8
+    // 保证日志是 UTF-8（PS 5.1 的 *> 重定向默认 UTF-16，utf8 读取会全是乱码断不掉标记）。
+    const runNodeElevated = (script, scriptArgs, logName) => {
+      const q = (s) => String(s).replace(/'/g, "''");
+      const logFile = path.join(DIR, '..', logName);
+      // 只杀 IDE：'Qoder*' 会连 Qoder Desktop（Qoder CN.exe / Qoder.exe）一起杀掉
+      // scriptArgs 每个参数都要单引号包住：安装路径含空格时会被 PS 按空格拆散
+      return `Get-Process -Name 'Qoder*IDE*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; ` +
+        `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ` +
+        `& '${q(process.execPath)}' '${q(script)}' ${scriptArgs.map((a) => `'${q(a)}'`).join(' ')} 2>&1 | Out-File -FilePath '${q(logFile)}' -Encoding utf8`;
+    };
+
     // 全部回滚：恢复 Qoder 原样（原 bundle、原 CSP、无代理、自动更新开），需要 UAC 提权
     if (url.pathname === '/api/revert' && req.method === 'POST') {
       // 回滚 = 恢复官方状态。默认保留模型记录的话，
@@ -1127,14 +1153,11 @@ const server = http.createServer(async (req, res) => {
         child.unref();
         return send(200, { ok: true, started: true, note: '回滚已在后台执行；完成后重启 Qoder IDE。' });
       }
-      const script = path.join(DIR, '..', 'revert-all.ps1');
-      if (!fs.existsSync(script)) return send(500, { ok: false, error: 'revert-all.ps1 不存在' });
-      const args = ['-NoProfile', '-Command',
-        `Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${script.replace(/'/g, "''")}','-Root','"${resolveIdeRoot().replace(/"/g, '""')}"'`];
-      // 同 /api/apply：必须等启动器跑完，否则提权进程不会真正拉起
-      try {
-        spawnSync('powershell.exe', args, { encoding: 'utf8', timeout: 20000, windowsHide: true });
-      } catch { /* ignore */ }
+      // 统一走 Node 版回滚（revert-patches.js 自述"取代 revert-all.ps1"）：
+      // 写同一个 _revert_all_log.txt、打同一个 REVERT-ALL DONE 标记，状态轮询不受影响。
+      const script = path.join(DIR, '..', 'scripts', 'revert-patches.js');
+      if (!fs.existsSync(script)) return send(500, { ok: false, error: 'revert-patches.js 不存在' });
+      runElevatedPs(runNodeElevated(script, ['--root', resolveIdeRoot(), '--keep-model-record'], '_revert_all_log.txt'));
       return send(200, { ok: true, started: true, note: '已弹出 UAC，请在系统弹窗中确认；完成后重启 Qoder IDE。' });
     }
 
@@ -1157,16 +1180,11 @@ const server = http.createServer(async (req, res) => {
         child.unref();
         return send(200, { ok: true, started: true, note: '补丁已在后台应用（会先关闭 Qoder IDE）；完成后重启 Qoder IDE。' });
       }
-      const script = path.join(DIR, '..', 'apply-all.ps1');
-      if (!fs.existsSync(script)) return send(500, { ok: false, error: 'apply-all.ps1 不存在' });
-      // 必须等这个「启动器」powershell 跑完，提权进程才真的会被拉起来。
-      // 以前用 spawn(detached + stdio:'ignore') 发完就 unref，结果提权命令
-      // 根本没有执行 —— 界面上点「应用补丁」永远没反应，也不报错。
-      const args = ['-NoProfile', '-Command',
-        `Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${script.replace(/'/g, "''")}','-Root','"${resolveIdeRoot().replace(/"/g, '""')}"'`];
-      try {
-        spawnSync('powershell.exe', args, { encoding: 'utf8', timeout: 20000, windowsHide: true });
-      } catch { /* 提权被拒也继续，日志里能看到 */ }
+      // 统一走 Node 版流水线：老 ps1 流水线（apply-all.ps1 + 7 个子脚本）已删除——
+      // 它比 Node 版少 2 条 byok 账号门控补丁，打完状态页会显示 byok 2/4 未命中。
+      const script = path.join(DIR, '..', 'scripts', 'apply-patches.js');
+      if (!fs.existsSync(script)) return send(500, { ok: false, error: 'apply-patches.js 不存在' });
+      runElevatedPs(runNodeElevated(script, ['--root', resolveIdeRoot()], '_apply_all_log.txt'));
       return send(200, { ok: true, started: true, note: '已弹出 UAC，请确认；完成后重启 Qoder IDE。' });
     }
 

@@ -45,7 +45,18 @@ function looksLikeIdeRoot(dir) {
  * （国际版与 CN 版数据目录并存时取 state.vscdb 最新修改的那个）。
  */
 function userDataDir(appDir) {
-  if (!IS_MAC) return path.join(process.env.APPDATA || '', 'Qoder');
+  if (!IS_MAC) {
+    const base = process.env.APPDATA || '';
+    let nameShort = 'Qoder';
+    try {
+      nameShort = JSON.parse(fs.readFileSync(path.join(appDir, 'product.json'), 'utf8')).nameShort || nameShort;
+    } catch { /* 读不到就用国际版默认 */ }
+    const primary = path.join(base, nameShort);
+    if (fs.existsSync(path.join(primary, 'User', 'globalStorage', 'state.vscdb'))) return primary;
+    const fallback = path.join(base, 'Qoder');
+    if (fs.existsSync(path.join(fallback, 'User', 'globalStorage', 'state.vscdb'))) return fallback;
+    return primary;
+  }
   let nameShort = 'QoderCN';
   try {
     nameShort = JSON.parse(fs.readFileSync(path.join(appDir, 'product.json'), 'utf8')).nameShort || nameShort;
@@ -82,13 +93,18 @@ function argvJsonCandidates() {
  *  停完会轮询确认进程真的退出了（macOS 上 IDE 还活着时写 bundle 会报 EPERM）。 */
 function stopIde(log, { waitMs = 10000 } = {}) {
   const { spawnSync } = require('child_process');
-  const psArgs = IS_MAC
-    ? ['pgrep', ['-f', 'Qoder.*IDE\\.app/Contents/MacOS']]
-    : ['tasklist', ['/FI', 'IMAGENAME eq Qoder IDE.exe', '/FO', 'CSV', '/NH']];
+  // CN 版进程名是「Qoder CN IDE.exe」；Qoder.exe / Qoder CN.exe 属于 Qoder Desktop，不能误杀
+  const ideExes = ['Qoder IDE.exe', 'Qoder CN IDE.exe'];
   const ideRunning = () => {
-    const [cmd, args] = psArgs;
-    const r = spawnSync(cmd, args, { encoding: 'utf8' });
-    return r.status === 0 && (r.stdout || '').trim().length > 0;
+    if (IS_MAC) {
+      const r = spawnSync('pgrep', ['-f', 'Qoder.*IDE\\.app/Contents/MacOS'], { encoding: 'utf8' });
+      return r.status === 0 && (r.stdout || '').trim().length > 0;
+    }
+    // tasklist 无匹配时 exit=0 并打印 INFO 提示，必须按 CSV 行匹配，不能只看输出非空
+    return ideExes.some((exe) => {
+      const r = spawnSync('tasklist', ['/FI', `IMAGENAME eq ${exe}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8' });
+      return r.status === 0 && /^"[^"]+\.exe"/m.test(r.stdout || '');
+    });
   };
 
   if (IS_MAC) {
@@ -96,17 +112,18 @@ function stopIde(log, { waitMs = 10000 } = {}) {
     // pkill 匹配不到时 exit=1，属于正常情况（IDE 没在跑）
     log(`pkill exit=${r.status}`);
   } else {
-    const r = spawnSync('taskkill', ['/IM', 'Qoder IDE.exe', '/F'], { encoding: 'utf8' });
-    try { spawnSync('taskkill', ['/IM', 'Qoder.exe', '/F'], { encoding: 'utf8' }); } catch { /* ignore */ }
-    log(`taskkill exit=${r.status}`);
+    for (const exe of ideExes) {
+      const r = spawnSync('taskkill', ['/IM', exe, '/F'], { encoding: 'utf8' });
+      log(`taskkill ${exe} exit=${r.status}`);
+    }
   }
 
   // 轮询等待进程退出；返回 false 表示超时还在跑
   const deadline = Date.now() + waitMs;
   let still = ideRunning();
   while (still && Date.now() < deadline) {
-    const { execSync } = require('child_process');
-    try { execSync('sleep 1'); } catch { /* ignore */ }
+    // execSync('sleep 1') 在 Windows（cmd 无 sleep）会静默失败，变成忙等
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
     still = ideRunning();
   }
   log(still ? 'WARNING: Qoder IDE 仍在运行' : 'qoder stopped (verified)');

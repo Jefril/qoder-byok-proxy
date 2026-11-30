@@ -95,7 +95,7 @@ function dropOutboundProxy(reason) {
   UPSTREAM_PROXY = null;
 }
 const MITM_HOSTS = new Set(
-  (process.env.MITM_HOSTS || 'api3.qoder.sh,center.qoder.sh,openapi.qoder.sh,api2.qoder.sh,api1.qoder.sh')
+  (process.env.MITM_HOSTS || 'api3.qoder.sh,center.qoder.sh,openapi.qoder.sh,api2.qoder.sh,api1.qoder.sh,gateway.qoder.com.cn,openapi.qoder.com.cn')
     .split(',').map((s) => s.trim()).filter(Boolean)
 );
 // CN 版后端域名与国际版不同（Desktop 隧道转发的目标不是 api3 的 GA IP），
@@ -1012,6 +1012,29 @@ function isInternalTask(text) {
   return false;
 }
 
+// CN 版（gateway.qoder.com.cn）的聊天请求不在头部带 x-model-source/x-model-key，
+// 模型信息放在请求体的 model_config 里（key/url/api_key/source）。头部识别不到时
+// 按请求体再判一次，否则自定义模型请求会被原样转给官方服务器，由服务端去生成
+// 「自定义模型池」失败（Failed to generate custom pool）。
+function customModelInBody(cfg, decoded) {
+  if (!decoded || !/"model_config"/.test(decoded)) return '';
+  let mc = null;
+  try { mc = extractJsonValue(decoded, 'model_config'); } catch { /* ignore */ }
+  if (!mc || typeof mc !== 'object') return '';
+  const src = String(mc.source || '').toLowerCase();
+  if (src && (cfg.customSourceValues || []).includes(src)) return 'source=' + src;
+  const rid = String(cfg.recordId || 'model_mocktest');
+  if (mc.key && String(mc.key) === rid) return 'key=' + mc.key;
+  const norm = (u) => {
+    try { const x = new URL(String(u)); return x.host + x.pathname.replace(/\/+$/, ''); } catch { return ''; }
+  };
+  const want = new Set();
+  if (cfg.upstream && cfg.upstream.baseUrl) want.add(norm(cfg.upstream.baseUrl));
+  for (const p of Object.values(cfg.profiles || {})) if (p && p.baseUrl) want.add(norm(p.baseUrl));
+  if (mc.url && want.has(norm(mc.url))) return 'url=' + mc.url;
+  return '';
+}
+
 function forward(req, res, bodyChunks) {
   const host = (req.headers.host || '').split(':')[0];
   const headers = { ...req.headers };
@@ -1046,8 +1069,10 @@ function forward(req, res, bodyChunks) {
       // fall through to the plain tunnel below
     } else {
       const isWikiTask = wikiBody;
+      const bodyCustom = customModelInBody(cfg, decoded);
+      if (bodyCustom) log({ kind: 'custom-serve-detect', why: bodyCustom, url: req.url });
       const isCustom = cfg.serveCustomModels &&
-        (cfg.customSourceValues.includes(modelSource) || /custom/i.test(modelKey) || isWikiTask);
+        (cfg.customSourceValues.includes(modelSource) || /custom/i.test(modelKey) || bodyCustom || isWikiTask);
       if ((isCustom || isWikiTask) && cfg.serveCustomModels) {
         if (isInternalTask(decoded)) {
           log({ kind: 'internal-task-passthrough', url: req.url, task: (/"task_id":"([^"]*)"/.exec(decoded) || [])[1] || '' });

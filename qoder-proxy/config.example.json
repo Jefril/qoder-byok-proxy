@@ -18,6 +18,7 @@
     "sessionId": "",
     "userAgent": ""
   },
+  "mitmHosts": ["gateway.qoder.com.cn", "openapi.qoder.com.cn"],
   "recordId": "model_mocktest",
   "proxyPort": 8788,
   "ideProxyPort": 8788,

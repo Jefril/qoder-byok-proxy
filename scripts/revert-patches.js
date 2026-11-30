@@ -36,7 +36,8 @@ const Log = (() => {
   const write = (m) => {
     const line = `[${new Date().toTimeString().slice(0, 8)}] ${m}`;
     console.log(line);
-    fs.appendFileSync(LOG_PATH, line + '\n', 'utf8');
+    // Windows 提权链路下日志被 Out-File 持有（EBUSY），stdout 由它捕获落盘，跳过
+    try { fs.appendFileSync(LOG_PATH, line + '\n', 'utf8'); } catch { /* locked */ }
   };
   return write;
 })();
@@ -61,7 +62,7 @@ function findPristineBackup() {
     /_applyByokRemoteEnabledFromResponse\(\w+\)\{const \w+=!0;/,
     /_isCustomModelSupportedByCurrentAccount\(\)\{return!0\}/,
     /\(\)=>!0\/\*qbp\*\//,
-    'shouldShowCommercialMessage(t,e){return!1;',
+    /static shouldShowCommercialMessage\(\w+,\w+\)\{return!1;/,
     '_lm=this;setInterval',
   ];
   const awMarker = /useMemo\)\(\(\)=>!1,\[\w+\.userPlan/;
@@ -81,7 +82,7 @@ function findPristineBackup() {
 }
 
 function main() {
-  if (fs.existsSync(LOG_PATH)) fs.unlinkSync(LOG_PATH);
+  if (fs.existsSync(LOG_PATH)) { try { fs.unlinkSync(LOG_PATH); } catch { /* locked: Out-File 打开时本就截断 */ } }
   Log(`start root=${ROOT} platform=${process.platform}`);
 
   const backupDir = findPristineBackup();

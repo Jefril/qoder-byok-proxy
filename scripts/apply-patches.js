@@ -45,7 +45,9 @@ function Log(m) {
   const line = `[${new Date().toTimeString().slice(0, 8)}] ${m}`;
   logLines.push(line);
   console.log(line);
-  if (!DRY) fs.appendFileSync(LOG_PATH, line + '\n', 'utf8');
+  // 控制台提权链路下日志被 PowerShell 的 Out-File 持有（EBUSY 禁写禁删），
+  // 那条链路的 stdout 本就由 Out-File 捕获落盘，这里写不进就跳过。
+  if (!DRY) { try { fs.appendFileSync(LOG_PATH, line + '\n', 'utf8'); } catch { /* locked */ } }
 }
 
 const wb = APP ? path.join(APP, Q.WB_REL) : '';
@@ -281,7 +283,9 @@ function stepResign() {
 
 // ---------------- 主流程 ----------------
 function main() {
-  if (!DRY && fs.existsSync(LOG_PATH)) fs.unlinkSync(LOG_PATH);
+  // 删旧日志防止上一次的 DONE 标记误报；被 Out-File 持有时会 EBUSY——
+  // 它打开文件时本就截断，跳过即可
+  if (!DRY && fs.existsSync(LOG_PATH)) { try { fs.unlinkSync(LOG_PATH); } catch { /* locked */ } }
   Log(`start root=${ROOT} platform=${process.platform}${DRY ? ' (dry)' : ''}`);
 
   if (!APP || !fs.existsSync(wb)) {
@@ -298,10 +302,8 @@ function main() {
 
   Log('stopping Qoder IDE...');
   const stopped = Q.stopIde(Log);
-  if (!DRY) {
-    const { execSync } = require('child_process');
-    try { execSync('sleep 2'); } catch { /* ignore */ }
-  }
+  // 等句柄释放再写 bundle；execSync('sleep 2') 在 Windows（cmd 无 sleep）会静默失败
+  if (!DRY) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
   if (!stopped) {
     Log('ABORT: Qoder CN IDE 仍在运行，macOS 不允许修改运行中 app 的 bundle（EPERM）。请手动退出后重试');
     Log('APPLY-ALL FAILED');

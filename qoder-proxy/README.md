@@ -198,7 +198,8 @@ Qoder 的 UA 是 `Go-http-client/1.1`，而 magpie 的 `libraries` 表把 `go-ht
 用脚本按当前 `config.upstream.model` 自动写回 Qoder 的模型记录：
 
 ```powershell
-pwsh -File E:\Project\AI\dsh\qoder-byok\scripts\sync-qoder-model.ps1
+node scripts\sync-model.js            # 读 config.json 的 upstream，写回模型记录
+node scripts\sync-model.js --root <安装目录>   # 安装目录不在默认位置时显式指定
 ```
 
 会更新显示名、上下文窗口、`is_vl`（是否支持图片）、`thinkingConfig`（等级选项）。改完重启 IDE 生效。
@@ -313,7 +314,7 @@ node E:\Project\AI\dsh\qoder-byok\qoder-proxy\admin.js
 上下文长度可在「上游配置」里手动覆盖。
 
 **切换模型做的事**：写 `config.json`（模型、显示名、`maxTokens`=模型输出上限、`reasoningEffort`=当前值或模型支持的第一个档位）
-+ 跑 `scripts/sync-qoder-model.ps1`（上下文长度、图片、思考能力、档位写入模型记录）。IDE 里显示名 3 秒内自动更新。
++ 跑 `scripts/sync-model.js`（上下文长度、图片、思考能力、档位写入模型记录）。IDE 里显示名 3 秒内自动更新。
 
 ### 补丁开关：按功能，不按编号
 
@@ -489,14 +490,14 @@ Get-Item 'D:\Qoder IDE\resources\app\out\vs\workbench\workbench.desktop.main.js'
   Select-Object LastWriteTime
 ```
 
-**修复**：补丁脚本幂等，重跑即可（会关闭 Qoder，跑完手动重开）：
+**修复**：补丁流水线幂等，重跑即可（会关闭 Qoder，跑完手动重开）：
 
 ```powershell
-node E:\Project\AI\dsh\qoder-byok\scripts\experts-patch.js --dry   # 先看哪些待应用（0 处 = 已应用）
-node E:\Project\AI\dsh\qoder-byok\scripts\experts-patch.js          # 需要管理员权限
+node scripts\apply-patches.js --dry   # 只检查锚点，不写文件
+node scripts\apply-patches.js         # 需要管理员权限；内部调 experts-patch.js
 ```
 
-之后必须重跑 `scripts/fix-qoder-checksums.ps1`（`apply-all.ps1` 会自动做）。
+校验和修复已包含在流水线里（checksums 步骤），不再需要单独跑脚本。
 
 > **注意**：不要指望「关掉自动更新」来避免——实测 Qoder 每次启动都会把它重置为 `true`
 > （见「自动更新（Qoder 会强制重置，注意）」）。真正的防线是**发现症状后重打补丁**。
@@ -580,20 +581,17 @@ node scripts\experts-patch.js --dry     # 只看哪些待应用
 ## 项目结构
 
 ```
-qoder-byok/
-├─ start.ps1 / start.cmd     一键启动/停止/查状态（唯一需要手动运行的入口）
-├─ apply-all.ps1             提权应用：7 步流水线，先校验两个 bundle 再逐条打
-├─ revert-all.ps1            提权回滚：反向替换，不依赖备份文件
-├─ scripts/                  补丁与模型同步脚本（由 apply-all / 控制台调用，不直接运行）
-│  ├─ experts-patch.js       8 条 bundle 补丁，每条独立可关；备份自动轮转
-│  ├─ run-experts-patch.ps1  apply-all 的中间层：找 node、读配置
-│  ├─ patch-qoder-byok.ps1   老一代补丁：解除 remote-enable 门控（byok 标记就靠它）
-│  ├─ patch-qoder-url.ps1    老一代补丁：把 baseurl 指向本地代理
-│  ├─ patch-qoder-merge.ps1  老一代补丁：合并模型记录字段
-│  ├─ patch-qoder-live-model.ps1 老一代补丁：实时模型名（live 标记）
-│  ├─ fix-qoder-live-patch.ps1   上面那条的收尾修正；apply-all 第 5 步会调它
-│  ├─ fix-qoder-checksums.ps1    修 product.json / featureFlags.json 的校验和
-│  └─ sync-qoder-model.ps1   把网关模型能力写进 Qoder 的 sqlite 模型记录
+qoder-byok-proxy/
+├─ start.ps1 / start.cmd     一键启动/停止/查状态（Windows 唯一需要手动运行的入口）
+├─ start.sh                  同上（macOS）
+├─ apply-all.sh              打补丁入口（macOS / 命令行，内部跑 scripts/apply-patches.js）
+├─ revert-all.sh             回滚入口（macOS / 命令行，内部跑 scripts/revert-patches.js）
+├─ scripts/                  补丁与模型同步脚本（由控制台 / 入口脚本调用，不直接运行）
+│  ├─ qoder-paths.js         跨平台路径与安装目录解析
+│  ├─ experts-patch.js       8 条 experts bundle 补丁，每条独立可关；备份自动轮转
+│  ├─ apply-patches.js       补丁流水线（byok / baseurl / merge / live / experts / 校验和）
+│  ├─ revert-patches.js      全量回滚（反向替换，不依赖备份）
+│  └─ sync-model.js          把网关模型能力写进 Qoder 的 sqlite 模型记录
 ├─ .gitignore                白名单式（先忽略全部，再逐个放行）
 └─ qoder-proxy/
    ├─ proxy.js               MITM 代理（8788）：解包 → 转发网关 → 包回 SSE 信封
@@ -630,7 +628,7 @@ qoder-byok/
 **入库与不入库**：`.gitignore` 用白名单，只放行源码与文档。
 以下只在本地存在、不进版本库 —— `config.json`（明文 apiKey）、`ca.key` / `leaf.key`
 （CA 私钥泄漏等于任何人都能伪造任意站点）、`proxy.log*`、`bodies/`、
-`_qoder_byok_backup/`（约 2.9 GB 的原始 bundle 快照，`revert-all.ps1` 的兜底来源）。
+`_qoder_byok_backup/`（约 2.9 GB 的原始 bundle 快照，`revert-patches.js` 的兜底来源）。
 
 ## 目录无关性（可以整体搬动）
 
@@ -662,7 +660,7 @@ Select-String -Path *.ps1, *.js, qoder-proxy\*.js, qoder-proxy\*.ps1 -Pattern 'E
 状态接口 补丁 4/4、代理在运行、安装目录 D:\Qoder IDE 正常识别
 文件落点 proxy.log 与 bodies/ 仍写在项目内，C:\ 根下无任何残留
 端到端   发一条真实对话：状态 200，custom-serve-end sawFinish=true
-脚本     apply-all.ps1 / scripts/run-experts-patch.ps1 从 C:\ 调用可正确定位兄弟脚本
+脚本     scripts/apply-patches.js 从 C:\ 调用可正确定位兄弟脚本
 ```
 
 `config.json` 里唯一带盘符的字段是 `ideRoot`（**被改的 Qoder 装在哪**，不是本项目在哪）。
@@ -807,7 +805,7 @@ node E:\Project\AI\dsh\qoder-byok\scripts\experts-patch.js --skip=P12         # 
 已经没有按场景注入的补丁了），传了也不会报错。
 ```
 
-之后必须重跑 `scripts/fix-qoder-checksums.ps1`（`apply-all.ps1` 会自动做）。
+校验和在 `apply-patches.js` 流水线末尾自动修复（不再需要单独跑脚本）。
 
 备份文件是 `<bundle>.bak-experts-<时间戳>`，每个 bundle 只保留最近 1 份 ——
 早期没有轮转，13 次应用堆了 1.4 GB。回滚并不依赖这些备份（revert 是反向替换补丁），
@@ -894,7 +892,7 @@ Qoder 会在退出时把它内存里的 settings / 模型状态整份写回，�
   没换 workbench bundle（本机 2026-10-29 22:59 那次就是这样），或手工回滚补丁把旧 bundle 盖了回去。
   恢复：重装 Qoder（同版本即可），再把补丁打回来。**回滚补丁时不要跨版本用旧备份**——备份里存的是当时的 bundle，
   盖到新版本上就会出现这种错位。
-- **Qoder 升级会冲掉补丁**：需重跑 `apply-all` 或 `experts-patch`，平时关闭自动更新（见「必读」章节）。
+- **Qoder 升级会冲掉补丁**：需重跑「应用全部补丁」（或 `node scripts\apply-patches.js`），平时关闭自动更新（见「必读」章节）。
 - **场景枚举名随版本变化**：脚本动态探测，不要硬编码。
 - **控制台没有 token 鉴权**，只监听 127.0.0.1，并用 `Origin` 校验挡掉浏览器跨站请求。
   本机上以命令行方式调用不受限制（这是刻意的，方便脚本化）。
