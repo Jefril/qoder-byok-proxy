@@ -819,18 +819,26 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
     },
   };
   // 响应处理提成独立函数，重试时新请求直接复用
-  const onUpstreamRes = (upRes) => {
-    res.writeHead(200, {
-      'content-type': 'text/event-stream;charset=UTF-8',
-      'cache-control': 'no-cache',
-      connection: 'keep-alive',
-    });
+  const onUpstreamRes = (upRes, attempt) => {
     const status = upRes.statusCode || 0;
     if (status >= 400) {
       // 上游用 JSON 报错时没有 data: 行，原样转发会让客户端收到空流（界面显示 llm_return_empty）。
       let errBody = '';
       upRes.on('data', (c) => { errBody += c.toString('utf8'); });
       upRes.on('end', () => {
+        // opencode.ai 的 inference 网关偶发 429 "service is overloaded"：请求根本没送到模型，
+        // 属于瞬时过载而非用户配额耗尽。此时客户端一个字节都还没收到，短暂退避后重发，
+        // IDE 端无感，避免把一次抖动直接弹成"上游限流，稍后重试"。
+        if (status === 429 && attempt < MAX_UPSTREAM_ATTEMPTS && !res.headersSent) {
+          log({ kind: 'custom-serve-retry', attempt, code: 'rate_limited', status });
+          setTimeout(() => sendUpstream(attempt + 1), 800 * attempt);
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': 'text/event-stream;charset=UTF-8',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        });
         const mapped = mapUpstreamError(status, errBody);
         log({ kind: 'upstream-error', status, code: mapped.code, message: mapped.message, body: errBody.slice(0, 600) });
         res.write(envelope({ error: mapped }));
@@ -839,6 +847,11 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
       });
       return;
     }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream;charset=UTF-8',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    });
     let buffer = '';
     let emittedChars = 0;      // 真正转发给客户端的内容量，0 = 上游给了空响应
     let sawFinish = false;     // 上游有没有给出 finish_reason（缺了就是半截断流）
@@ -903,7 +916,7 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
     });
   };
   const sendUpstream = (attempt) => {
-    const upstreamReq = transport.request(upstreamReqOpts, onUpstreamRes);
+    const upstreamReq = transport.request(upstreamReqOpts, (upRes) => onUpstreamRes(upRes, attempt));
     upstreamReq.on('error', (e) => {
       const detail = String((e && e.message) || (e && e.code) || (e && e.name) || e);
       const nested = (e && Array.isArray(e.errors)) ? e.errors.map((x) => x.code || x.message).filter(Boolean).join(',') : '';
