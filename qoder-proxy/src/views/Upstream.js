@@ -182,7 +182,7 @@ export default {
 
     el.innerHTML = Card({
       title: isNew ? '新建上游' : `编辑「${this.esc(v.name)}」`,
-      subtitle: isNew ? '填好后保存，会立即生效' : '保存后立即生效并同步模型记录',
+      subtitle: isNew ? '保存只记录配置，不会自动切换生效' : '保存只更新配置，不会切换生效；切换请在列表点「设为当前」',
       icon: Icon.settings,
       iconVariant: 'info',
       children: `
@@ -245,8 +245,9 @@ export default {
             <button class="btn btn--ghost" data-up="reload-models">刷新网关模型</button>
           </div>
           <div class="btn-group">
+            ${isNew ? '' : '<button class="btn btn--ghost" data-up="saveas">另存为</button>'}
             ${isNew ? '' : '<button class="btn btn--ghost" data-up="cancel">取消编辑</button>'}
-            <button class="btn btn--primary" data-up="save">${isNew ? '创建并启用' : '保存并生效'}</button>
+            <button class="btn btn--primary" data-up="save">保存</button>
           </div>
         </div>
       `,
@@ -455,12 +456,16 @@ export default {
         return;
       }
       if (act === 'save') {
-        await this.handleSave(el);
+        await this.handleSave(el, false);
+        return;
+      }
+      if (act === 'saveas') {
+        await this.handleSave(el, true);
       }
     });
   },
 
-  async handleSave(btn) {
+  async handleSave(btn, asNew = false) {
     const form = document.getElementById('up-form-el');
     if (!form) return;
 
@@ -475,6 +480,12 @@ export default {
     if (!name) return toast.error('请填写名称');
     if (!baseUrl) return toast.error('请填写 Base URL');
     if (!model) return toast.error('请填写模型 ID');
+
+    const renameFrom = this.editing?.name || '';
+    if (asNew) {
+      if (!renameFrom) return toast.warning('请先点开一套已有配置再另存为');
+      if (name === renameFrom) return toast.warning('「另存为」请先改一个不同的名称');
+    }
 
     const num = (k) => {
       const raw = String(fd.get(k) || '').trim();
@@ -495,19 +506,24 @@ export default {
     // 只有填了 key 才提交，否则沿用已保存的
     if (apiKey) upstream.apiKey = apiKey;
 
+    const payload = { name, upstream };
+    if (renameFrom) payload.renameFrom = renameFrom;
+    // 新建 / 另存为要求名称未被占用，后端会再校验一次
+    if (asNew || !renameFrom) payload.create = true;
+
     const orig = btn.innerHTML;
     btn.disabled = true;
     btn.innerHTML = '保存中…';
 
     try {
-      await actions.saveProfile({ name, upstream, activate: true });
+      await actions.saveProfile(payload);
       this.editing = null;
       this.apiKeyMasked = false;
       this.formSource = '__none__';
       await actions.loadProfiles();
       this.renderForm();
       this.renderList();
-      toast.success(`已保存「${name}」并启用`);
+      toast.success(asNew ? `已另存为「${name}」` : `已保存「${name}」（未切换生效）`);
     } catch (err) {
       toast.error(err.message || '保存失败');
     } finally {

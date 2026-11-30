@@ -468,7 +468,7 @@ function latestLogDir() {
   } catch { return null; }
 }
 
-const UPSTREAM_FIELDS = ['baseUrl', 'apiKey', 'model', 'displayName', 'reasoningEffort', 'maxTokens', 'contextLength'];
+const UPSTREAM_FIELDS = ['baseUrl', 'apiKey', 'model', 'displayName', 'reasoningEffort', 'maxTokens', 'contextLength', 'temperature', 'topP'];
 function pickUpstream(src) {
   const out = {};
   for (const k of UPSTREAM_FIELDS) if (src[k] !== undefined) out[k] = src[k];
@@ -836,6 +836,8 @@ const server = http.createServer(async (req, res) => {
         reasoningEffort: profiles[name].reasoningEffort || '',
         maxTokens: profiles[name].maxTokens || null,
         contextLength: profiles[name].contextLength || null,
+        temperature: profiles[name].temperature ?? null,
+        topP: profiles[name].topP ?? null,
       }));
       return send(200, { ok: true, active: cfg.activeProfile || '', list });
     }
@@ -845,8 +847,17 @@ const server = http.createServer(async (req, res) => {
       if (!clean) return send(400, { ok: false, error: '名字不能为空' });
       const cfg = loadConfig();
       cfg.profiles = cfg.profiles || {};
-      const merged = Object.assign({}, cfg.profiles[clean] || {}, pickUpstream(p.upstream || {}));
-      if (p.renameFrom && p.renameFrom !== clean && cfg.profiles[p.renameFrom]) delete cfg.profiles[p.renameFrom];
+      const isCreate = p.create === true;
+      // 新建 / 另存为：同名已存在就拒绝，避免静默覆盖另一套配置
+      if (isCreate && cfg.profiles[clean]) return send(409, { ok: false, error: `已有名为「${clean}」的配置` });
+      // 改名或另存为都以旧条目为合并基准，否则旧条目里的 apiKey 等未回传字段会丢
+      const from = p.renameFrom && p.renameFrom !== clean ? p.renameFrom : clean;
+      if (from !== clean && !isCreate && cfg.profiles[clean]) return send(409, { ok: false, error: `已有名为「${clean}」的配置` });
+      const merged = Object.assign({}, cfg.profiles[from] || {}, pickUpstream(p.upstream || {}));
+      if (from !== clean && !isCreate && cfg.profiles[from]) {
+        delete cfg.profiles[from];
+        if (cfg.activeProfile === from) cfg.activeProfile = clean;
+      }
       cfg.profiles[clean] = merged;
       // shared settings that live outside a profile
       const sh = p.shared || {};
@@ -854,16 +865,16 @@ const server = http.createServer(async (req, res) => {
       if (typeof sh.injectTools === 'boolean') cfg.injectTools = sh.injectTools;
       if (typeof sh.serveWiki === 'boolean') cfg.serveWiki = sh.serveWiki;
       if (sh.proxyPort) cfg.proxyPort = Number(sh.proxyPort);
-      // 保存当前正在编辑的这一套时，同步生效（同样先清掉由 profile 管理的字段）
-      if (p.activate !== false) {
+      // 保存不等于生效：不切换 activeProfile，也不写 IDE 的模型记录。
+      // 但保存的如果正是当前生效的那套，字段要和 cfg.upstream 保持一致，
+      // 否则代理和 /api/status 会继续用旧值。
+      if (cfg.activeProfile === clean) {
         const base = Object.assign({}, cfg.upstream);
         for (const k of UPSTREAM_FIELDS) delete base[k];
         cfg.upstream = Object.assign(base, pickUpstream(merged));
-        cfg.activeProfile = clean;
       }
       writeJSON(CONFIG, cfg);
-      const sync = p.activate !== false ? syncRecord() : null;
-      return send(200, { ok: true, active: cfg.activeProfile, sync });
+      return send(200, { ok: true, active: cfg.activeProfile });
     }
     if (url.pathname === '/api/profiles/apply' && req.method === 'POST') {
       const { name } = await body();
