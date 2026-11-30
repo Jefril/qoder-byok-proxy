@@ -10,6 +10,7 @@
 //   7) experts                调 experts-patch.js（P1/P4/P5a-c/P6/P13/P12）
 //   8) checksums              统一重算 product.json / featureFlags.json
 //   9) syntax check           node --check 两个 bundle
+//   10) resign                macOS ad-hoc 重签名（改内容后原签名失效，否则报「已损坏」）
 //
 // 日志：仓库根 _apply_all_log.txt；完成标记 APPLY-ALL DONE / APPLY-ALL FAILED
 // （admin.js 的 /api/apply-status 按这两个字符串轮询，别改）。
@@ -260,6 +261,24 @@ function stepSyntaxCheck() {
   }
 }
 
+// 打补丁后 bundle 签名校验必然失效，macOS 会报「已损坏，无法打开」。
+// 必须在收尾时 ad-hoc 重签（--deep 覆盖所有嵌套 helper/framework）。
+// codesign 只认 .app bundle 根，不认 Electron 的 Contents/Resources/app 目录。
+function stepResign() {
+  if (!Q.IS_MAC) { Log('resign: skipped (windows)'); return; }
+  if (DRY) { Log('resign: skipped (dry)'); return; }
+  const parts = APP.split(path.sep);
+  const idx = parts.findIndex((s) => s.endsWith('.app'));
+  if (idx < 0) { Log('resign: no .app bundle under root, skipped'); return; }
+  const bundleRoot = parts.slice(0, idx + 1).join(path.sep);
+  const r = spawnSync('codesign', ['--force', '--deep', '--sign', '-', bundleRoot], { encoding: 'utf8' });
+  Log(`resign: exit=${r.status} (${bundleRoot})`);
+  if (r.status !== 0) throw new Error(`codesign failed: ${(r.stderr || r.stdout || '').trim().slice(0, 200)}`);
+  const v = spawnSync('codesign', ['--verify', '--deep', bundleRoot], { encoding: 'utf8' });
+  Log(`resign verify: exit=${v.status}`);
+  if (v.status !== 0) throw new Error('signature verify failed after resign');
+}
+
 // ---------------- 主流程 ----------------
 function main() {
   if (!DRY && fs.existsSync(LOG_PATH)) fs.unlinkSync(LOG_PATH);
@@ -278,12 +297,29 @@ function main() {
   Log('bundle ok: both present');
 
   Log('stopping Qoder IDE...');
-  Q.stopIde(Log);
+  const stopped = Q.stopIde(Log);
   if (!DRY) {
     const { execSync } = require('child_process');
     try { execSync('sleep 2'); } catch { /* ignore */ }
   }
-  Log('qoder stopped');
+  if (!stopped) {
+    Log('ABORT: Qoder CN IDE 仍在运行，macOS 不允许修改运行中 app 的 bundle（EPERM）。请手动退出后重试');
+    Log('APPLY-ALL FAILED');
+    process.exit(2);
+  }
+  // 写探测：只打开不写，复现真实写入路径。IDE 没退干净时这里会提前拦下，
+  // 而不是让 7 个步骤各自报一堆 EPERM。
+  for (const f of [wb, aw]) {
+    try {
+      const fd = fs.openSync(f, 'r+');
+      fs.closeSync(fd);
+    } catch (e) {
+      Log(`ABORT: 写探测失败 ${path.basename(f)}: ${e.message}（IDE 未退出/文件被占用）`);
+      Log('APPLY-ALL FAILED');
+      process.exit(2);
+    }
+  }
+  Log('write-probe ok: both bundles writable');
 
   const steps = [
     ['byok-unlock', () => { if (!DRY) stepBackup(); stepByok(); }],
@@ -294,6 +330,7 @@ function main() {
     ['experts', stepExperts],
     ['checksums', stepChecksums],
     ['syntax', stepSyntaxCheck],
+    ['resign', stepResign],
   ];
 
   const results = [];

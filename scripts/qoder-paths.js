@@ -78,19 +78,39 @@ function argvJsonCandidates() {
 }
 
 /** 停掉正在运行的 Qoder IDE（打补丁前文件不能被占用，且退出时会写回覆盖）。
- *  只匹配 *IDE*.app，不会误杀 Qoder Desktop（Qoder CN.app）。 */
-function stopIde(log) {
+ *  只匹配 *IDE*.app，不会误杀 Qoder Desktop（Qoder CN.app）。
+ *  停完会轮询确认进程真的退出了（macOS 上 IDE 还活着时写 bundle 会报 EPERM）。 */
+function stopIde(log, { waitMs = 10000 } = {}) {
+  const { spawnSync } = require('child_process');
+  const psArgs = IS_MAC
+    ? ['pgrep', ['-f', 'Qoder.*IDE\\.app/Contents/MacOS']]
+    : ['tasklist', ['/FI', 'IMAGENAME eq Qoder IDE.exe', '/FO', 'CSV', '/NH']];
+  const ideRunning = () => {
+    const [cmd, args] = psArgs;
+    const r = spawnSync(cmd, args, { encoding: 'utf8' });
+    return r.status === 0 && (r.stdout || '').trim().length > 0;
+  };
+
   if (IS_MAC) {
-    const { spawnSync } = require('child_process');
     const r = spawnSync('pkill', ['-f', 'Qoder.*IDE\\.app/Contents/MacOS'], { encoding: 'utf8' });
     // pkill 匹配不到时 exit=1，属于正常情况（IDE 没在跑）
     log(`pkill exit=${r.status}`);
   } else {
-    const { spawnSync } = require('child_process');
     const r = spawnSync('taskkill', ['/IM', 'Qoder IDE.exe', '/F'], { encoding: 'utf8' });
     try { spawnSync('taskkill', ['/IM', 'Qoder.exe', '/F'], { encoding: 'utf8' }); } catch { /* ignore */ }
     log(`taskkill exit=${r.status}`);
   }
+
+  // 轮询等待进程退出；返回 false 表示超时还在跑
+  const deadline = Date.now() + waitMs;
+  let still = ideRunning();
+  while (still && Date.now() < deadline) {
+    const { execSync } = require('child_process');
+    try { execSync('sleep 1'); } catch { /* ignore */ }
+    still = ideRunning();
+  }
+  log(still ? 'WARNING: Qoder IDE 仍在运行' : 'qoder stopped (verified)');
+  return !still;
 }
 
 /** SHA256 → base64 → 去掉 '='，与 Qoder product.json 里的 checksums 格式一致 */
