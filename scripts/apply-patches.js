@@ -203,18 +203,27 @@ function stepLiveModel() {
   // 控制台切上游（自动 sync 写库）后 IDE 3s 内自动生效，无需重启。
   // `_cur=JSON.stringify([_m.displayName` 是 v2 特征；`_lm=this;setInterval` 保留为 revert 的脏标记。
   const poller = 'this._registerGetCustomModelsHandler();const _lm=this;setInterval(async()=>{try{const _r=await fetch("http://127.0.0.1:8788/state");const _j=await _r.json();if(!_j)return;const _m=_lm._models&&_lm._models.find(x=>x.id===(_j.recordId||"model_mocktest"));if(!_m)return;const _cur=JSON.stringify([_m.displayName,_m.is_vl,_m.is_reasoning,_m.max_input_tokens,_m.max_output_tokens,_m.thinkingConfig]);const _nw=JSON.stringify([_j.displayName,_j.is_vl,_j.is_reasoning,_j.max_input_tokens,_j.max_output_tokens,_j.thinkingConfig]);if(_cur!==_nw){_m.displayName=_j.displayName;_m.is_vl=_j.is_vl;_m.is_reasoning=_j.is_reasoning;_m.max_input_tokens=_j.max_input_tokens;_m.max_output_tokens=_j.max_output_tokens;_m.thinkingConfig=_j.thinkingConfig;_lm._storeModels(!1);_lm._onDidChangeModels.fire(_lm.getModels())}}catch{}},3000)}';
+  // v3：/state 的 recordsVersion 变化即全表重载（records 不含 apiKey）。
+  // 后台改/切模型 3s 内 IDE 自动生效，且重载走 IDE 自身写回，时序安全。
+  // 保留 v2 的按 id 字段热同步作兜底；`_rv!==_lv` 是 v3 特征，revert 脏标记仍看 `_lm=this;setInterval`。
+  const pollerV3 = 'this._registerGetCustomModelsHandler();const _lm=this;let _lv="";setInterval(async()=>{try{const _r=await fetch("http://127.0.0.1:8788/state");const _j=await _r.json();if(!_j)return;const _rv=String(_j.recordsVersion||"");if(_rv&&_rv!==_lv&&Array.isArray(_j.records)){_lm._models=_j.records;_lm._storeModels(!0);_lm._onDidChangeModels.fire(_lm.getModels());_lv=_rv;return}const _m=_lm._models&&_lm._models.find(x=>x.id===(_j.recordId||"model_mocktest"));if(!_m)return;const _cur=JSON.stringify([_m.displayName,_m.is_vl,_m.is_reasoning,_m.max_input_tokens,_m.max_output_tokens,_m.thinkingConfig]);const _nw=JSON.stringify([_j.displayName,_j.is_vl,_j.is_reasoning,_j.max_input_tokens,_j.max_output_tokens,_j.thinkingConfig]);if(_cur!==_nw){_m.displayName=_j.displayName;_m.is_vl=_j.is_vl;_m.is_reasoning=_j.is_reasoning;_m.max_input_tokens=_j.max_input_tokens;_m.max_output_tokens=_j.max_output_tokens;_m.thinkingConfig=_j.thinkingConfig;_lm._storeModels(!1);_lm._onDidChangeModels.fire(_lm.getModels())}}catch{}},3000)}';
   for (const f of [wb, aw]) {
     const t = fs.readFileSync(f, 'utf8');
-    if (t.includes('_cur=JSON.stringify([_m.displayName')) { Log(`${path.basename(f)}: poller v2 already present`); continue; }
+    if (t.includes('_rv!==_lv')) { Log(`${path.basename(f)}: poller v3 already present`); continue; }
+    if (t.includes(poller)) {
+      writeFileIfChanged(f, t.split(poller).join(pollerV3), Log);
+      Log(`${path.basename(f)}: poller upgraded v2 -> v3`);
+      continue;
+    }
     if (t.includes(pollerV1)) {
-      writeFileIfChanged(f, t.split(pollerV1).join(poller), Log);
-      Log(`${path.basename(f)}: poller upgraded v1 -> v2`);
+      writeFileIfChanged(f, t.split(pollerV1).join(pollerV3), Log);
+      Log(`${path.basename(f)}: poller upgraded v1 -> v3`);
       continue;
     }
     const hits = t.split(anchor).length - 1;
     if (hits !== 1) throw new Error(`poller anchor count ${hits} in ${f}`);
-    writeFileIfChanged(f, t.split(anchor).join(poller), Log);
-    Log(`${path.basename(f)}: poller patched (v2)`);
+    writeFileIfChanged(f, t.split(anchor).join(pollerV3), Log);
+    Log(`${path.basename(f)}: poller patched (v3)`);
   }
   Log('live-model DONE');
 }

@@ -475,6 +475,18 @@ function pickUpstream(src) {
   return out;
 }
 
+// active 记录 id：profiles 模式下记录 id 稳定为 <recordId>_<profile名>（与 sync-model 一致），
+// 不随切换换 id，轮询器热同步才不会改错记录
+function activeRecordId(cfg) {
+  const base = (cfg && cfg.recordId) || 'model_mocktest';
+  const ap = cfg && cfg.activeProfile;
+  if (ap && cfg.profiles && cfg.profiles[ap]) {
+    const slug = String(ap).replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'profile';
+    return `${base}_${slug}`;
+  }
+  return base;
+}
+
 function writeRecords(arr) {
   const json = JSON.stringify(arr);
   const r = spawnSync(SQLITE, [stateDbPath(), `UPDATE ItemTable SET value = CAST('${sqlLit(json)}' AS TEXT) WHERE key='aicoding.customModels';`], { encoding: 'utf8', timeout: 8000 });
@@ -525,7 +537,7 @@ function syncRecord() {
   if (override > 0) {
     const arr = readRecord();
     if (arr && arr.length) {
-      const idx = Math.max(0, arr.findIndex((x) => x.id === cfg.recordId));
+      const idx = Math.max(0, arr.findIndex((x) => x.id === activeRecordId(cfg)));
       if (arr[idx].max_input_tokens !== override) {
         arr[idx].max_input_tokens = override;
         const err = writeRecords(arr);
@@ -540,7 +552,7 @@ function syncRecord() {
   let bindNote = ' (场景绑定未改：同步未成功)';
   if (r.status === 0) {
     const recs = readRecord();
-    const want = cfg.recordId || 'model_mocktest';
+    const want = activeRecordId(cfg);
     const exists = Array.isArray(recs) && recs.some((x) => x && x.id === want);
     bindNote = exists ? bindScenesToCustom(want) : ' (场景绑定未改：模型记录不存在)';
   }
@@ -588,7 +600,7 @@ function readBindValue(scene) {
 
 function repairSceneBindings() {
   const cfg = loadConfig();
-  const want = cfg.recordId || 'model_mocktest';
+  const want = activeRecordId(cfg);
   const recs = readRecord();
   if (!Array.isArray(recs) || !recs.some((x) => x && x.id === want)) return [];  // 记录都没有就别写
   const fixed = [];

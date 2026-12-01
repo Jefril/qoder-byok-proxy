@@ -1,12 +1,11 @@
 // 把上游网关的模型元数据同步进 Qoder 的自定义模型记录（state.vscdb）。
-// 取代 sync-qoder-model.ps1，跨平台（macOS 自带 sqlite3）。
-//
-// 读 qoder-proxy/config.json 的 upstream（baseUrl/apiKey/model/displayName/
-// reasoningEffort/maxTokens），查网关 /models，重写 aicoding.customModels，
-// 让 IDE 显示正确的模型名、上下文窗口、视觉/推理标记与思考档位。
+// 多上游版：遍历 config.profiles 每套写一条记录，IDE 模型选择器可直选。
+// 记录 id 稳定为 <id>_<profile名>（activeProfile 仅决定排序），不随切换换 id；
+// 记录的 model 字段写真名（如 glm-5.3），代理据此按请求体分流。
+// 无 profiles 时退回单记录（只写 upstream，兼容旧配置）。
 //
 // 用法：node sync-model.js [--root <dir>] [--id model_mocktest]
-// 退出码：0 成功；2 配置缺失；3 网关查询失败；4 模型不存在；5 sqlite 失败
+// 退出码：0 成功；2 配置缺失；5 sqlite 失败
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -31,12 +30,7 @@ try {
   process.exit(2);
 }
 const up = cfg.upstream || {};
-if (!up.baseUrl || !up.apiKey || !up.model) {
-  console.error('upstream 未配置完整（baseUrl / apiKey / model）');
-  process.exit(2);
-}
-const base = up.baseUrl.replace(/\/+$/, '');
-console.log(`gateway: ${base}  model: ${up.model}`);
+const PROFILES = cfg.profiles && Object.keys(cfg.profiles).length ? cfg.profiles : null;
 
 function rootDir() {
   const r = argOf('root');
@@ -54,52 +48,72 @@ const DB = path.join(Q.userDataDir(APP), 'User', 'globalStorage', 'state.vscdb')
 // 单引号翻倍：拼进 SQL 的所有值必须过这里，displayName 里有 ' 时 UPDATE 才不会静默失败
 const sqlLit = (v) => String(v).replace(/'/g, "''");
 
-(async () => {
-  let j;
-  try {
-    const res = await fetch(`${base}/models`, {
-      headers: { authorization: `Bearer ${up.apiKey}` },
-      signal: AbortSignal.timeout(30000),
-    });
-    if (!res.ok) { console.error(`HTTP ${res.status}`); process.exit(3); }
-    j = await res.json();
-  } catch (e) {
-    console.error(`网关查询失败: ${e.message}`);
-    process.exit(3);
-  }
-  const m = (j.data || []).find((x) => x.id === up.model);
-  if (!m) { console.error(`model ${up.model} not found on gateway`); process.exit(4); }
-
-  // 用户在控制台显式设的显示名原样使用；网关返回 "cn:xxx" / "a/b" 这类前缀时取最后一段
-  let displayName;
-  if (up.displayName) {
-    displayName = up.displayName;
-  } else {
-    displayName = m.display_name || m.id;
-    if (/^[a-z]+:/.test(displayName) || displayName.includes('/')) {
-      displayName = m.id.split(/[/:]/).pop();
+// 同 baseUrl+key 的网关查询只打一次
+function gwFetcher() {
+  const cache = new Map();
+  return async (baseUrl, apiKey) => {
+    const k = `${baseUrl}|${apiKey}`;
+    if (cache.has(k)) return cache.get(k);
+    let j = null;
+    // 直连 Cloudflare 间歇抖动，最多 3 次、间隔 1s，仍败则用配置兜底
+    for (let i = 0; i < 3 && !j; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 1000));
+      try {
+        const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/models`, {
+          headers: { authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (res.ok) j = await res.json();
+      } catch { /* 网关失败降级，用配置兜底 */ }
     }
-  }
-  // 兼容两种网关元数据格式：bigmodel 顶层 max_input_tokens/max_output_tokens/reasoning(_levels)；
-  // opencode 的 limit.context/limit.output 与 capabilities.reasoning.{supported,effort}
+    cache.set(k, j);
+    return j;
+  };
+}
+
+// 兼容 bigmodel 顶层字段与 opencode 的 limit/capabilities 两种格式
+function gatewayMeta(m) {
+  if (!m) return null;
   const caps = m.capabilities || {};
   const gwLimit = m.limit || {};
   const gwInput = Number(m.max_input_tokens) > 0 ? Number(m.max_input_tokens) : Number(gwLimit.context) || 0;
   const gwOutput = Number(m.max_output_tokens) > 0 ? Number(m.max_output_tokens) : Number(gwLimit.output) || 0;
-  // 输入上限：控制台配的 contextLength 优先，其次网关报的值，最后退回默认
-  const maxInput = Number(up.contextLength) > 0 ? Number(up.contextLength) : (gwInput > 0 ? gwInput : 128000);
-  // 输出上限：控制台配的 maxTokens 优先，其次网关报的值
-  const maxOutput = Number(up.maxTokens) > 0 ? Number(up.maxTokens) : (gwOutput > 0 ? gwOutput : 0);
-  // 视觉标记：网关可能返回字面量 "image"，也可能是 MIME 形式 "image/jpeg"/"image/webp"（如 opencode），都算
-  const isVl = ((m.modalities && m.modalities.input) || []).some((s) => s === 'image' || String(s).startsWith('image/'));
-  const isReasoning = !!m.reasoning || !!(caps.reasoning && caps.reasoning.supported);
-  const levels = (m.reasoning_levels || (caps.reasoning && caps.reasoning.effort) || []).filter(Boolean);
+  return {
+    displayName: m.display_name || m.id || '',
+    maxInput: gwInput,
+    maxOutput: gwOutput,
+    // 网关可能回 "image" 或 MIME 形式 "image/jpeg"，都算
+    isVl: ((m.modalities && m.modalities.input) || []).some((s) => s === 'image' || String(s).startsWith('image/')),
+    isReasoning: !!m.reasoning || !!(caps.reasoning && caps.reasoning.supported),
+    levels: (m.reasoning_levels || (caps.reasoning && caps.reasoning.effort) || []).filter(Boolean),
+  };
+}
+
+function buildRecord(p, meta, recId) {
+  // 控制台显式设的显示名原样使用；网关带 "cn:xxx" / "a/b" 前缀时取最后一段
+  let displayName = p.displayName;
+  if (!displayName) {
+    displayName = (meta && meta.displayName) || p.model;
+    if (/^[a-z]+:/.test(displayName) || displayName.includes('/')) {
+      displayName = p.model.split(/[/:]/).pop();
+    }
+  }
+  const maxInput = Number(p.contextLength) > 0
+    ? Number(p.contextLength)
+    : ((meta && meta.maxInput) > 0 ? meta.maxInput : 128000);
+  const maxOutput = Number(p.maxTokens) > 0
+    ? Number(p.maxTokens)
+    : ((meta && meta.maxOutput) > 0 ? meta.maxOutput : 0);
+  const isVl = !!(meta && meta.isVl);
+  // 网关没报能力时（如 bigmodel 只回 id），用 profile 配的 reasoningEffort 兜底
+  const isReasoning = meta ? (meta.isReasoning || !!p.reasoningEffort) : !!p.reasoningEffort;
+  let levels = (meta && meta.levels) || [];
+  if (!levels.length && isReasoning && p.reasoningEffort) levels = [p.reasoningEffort];
 
   let efforts = null;
   let defaultLevel = null;
   if (levels.length) {
-    // 默认思考档位：控制台选的优先（前提是该模型支持这一档），否则退回第一档
-    defaultLevel = up.reasoningEffort && levels.includes(up.reasoningEffort) ? up.reasoningEffort : levels[0];
+    defaultLevel = p.reasoningEffort && levels.includes(p.reasoningEffort) ? p.reasoningEffort : levels[0];
     efforts = {};
     for (const l of levels) {
       efforts[l] = { display_name: { cn_zh: l, en_us: l }, isDefault: l === defaultLevel };
@@ -107,13 +121,13 @@ const sqlLit = (v) => String(v).replace(/'/g, "''");
   }
 
   const record = {
-    id: ID,
+    id: recId,
     provider: 'deepseek',
     providerDisplayName: 'DeepSeek',
-    model: 'local-model',
+    model: p.model,
     displayName,
-    baseUrl: up.baseUrl,
-    apiKey: up.apiKey,
+    baseUrl: p.baseUrl,
+    apiKey: p.apiKey,
     visible: true,
     hasApiKey: true,
     is_vl: isVl,
@@ -129,8 +143,55 @@ const sqlLit = (v) => String(v).replace(/'/g, "''");
       disabled: { isDefault: false },
     };
   }
+  return record;
+}
 
-  const json = JSON.stringify([record]);
+const slug = (name) => String(name).replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'profile';
+
+(async () => {
+  const active = cfg.activeProfile || '';
+  // activeProfile 排最前，其余按配置顺序；model 同名只留首条（代理按 model 分流）
+  const entries = [];
+  if (PROFILES) {
+    const names = Object.keys(PROFILES).sort((a, b) => (a === active ? -1 : b === active ? 1 : 0));
+    const seen = new Set();
+    for (const name of names) {
+      const p = PROFILES[name];
+      if (!p || !p.model || !p.baseUrl || !p.apiKey) {
+        console.warn(`跳过 profile ${name}: 缺 model/baseUrl/apiKey`);
+        continue;
+      }
+      if (seen.has(p.model)) {
+        console.warn(`跳过 profile ${name}: 模型 ${p.model} 重复`);
+        continue;
+      }
+      seen.add(p.model);
+      entries.push({ name, p, isActive: name === active });
+    }
+  }
+  if (!entries.length) {
+    if (!up.baseUrl || !up.apiKey || !up.model) {
+      console.error('upstream 未配置完整（baseUrl / apiKey / model）且无可用 profiles');
+      process.exit(2);
+    }
+    entries.push({ name: '', p: up, isActive: true });
+  }
+
+  const gw = gwFetcher();
+  const records = [];
+  for (const { name, p } of entries) {
+    // id 稳定绑定 profile，不随切换换 id（轮询器按 id 热同步，换 id 会改错记录）
+    const recId = name ? `${ID}_${slug(name)}` : ID;
+    let j = null;
+    try { j = await gw(p.baseUrl, p.apiKey); } catch { /* ignore */ }
+    const m = j && Array.isArray(j.data) ? j.data.find((x) => x.id === p.model) : null;
+    if (!m) console.warn(`profile ${name || 'upstream'}: 网关未查到 ${p.model}，用配置兜底`);
+    const rec = buildRecord(p, gatewayMeta(m), recId);
+    records.push(rec);
+    console.log(`record [${name || 'upstream'}] id=${rec.id} model=${rec.model} displayName=${rec.displayName}`);
+  }
+
+  const json = JSON.stringify(records);
   const sqlite = process.env.SQLITE3 || 'sqlite3';
   const sql = `UPDATE ItemTable SET value = CAST('${sqlLit(json)}' AS TEXT) WHERE key='aicoding.customModels';`;
   const r = spawnSync(sqlite, [DB, sql], { encoding: 'utf8', timeout: 30000 });
@@ -139,11 +200,6 @@ const sqlLit = (v) => String(v).replace(/'/g, "''");
     process.exit(5);
   }
 
-  console.log('record updated:');
-  console.log(`  displayName       = ${displayName}`);
-  console.log(`  max_input_tokens  = ${maxInput}`);
-  console.log(`  is_vl             = ${isVl}`);
-  console.log(`  is_reasoning      = ${isReasoning}  levels=${levels.join(',')}`);
-  console.log(`  max_output_tokens = ${maxOutput}`);
+  console.log(`${records.length} 条记录已写入 aicoding.customModels`);
   console.log('Restart Qoder IDE to reload the model list.');
 })();
