@@ -888,9 +888,6 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
     let buffer = '';
     let emittedChars = 0;      // 真正转发给客户端的内容量，0 = 上游给了空响应
     let sawFinish = false;     // 上游有没有给出 finish_reason（缺了就是半截断流）
-    // 排障采样：聚合本次响应的全部 tool_calls，end 时落盘 bodies/toolcalls-*.json
-    // （客户端会丢弃校验失败的调用，不回传历史，只有在这里能看到模型原始参数）
-    const toolAgg = new Map();
     // 必须用 StringDecoder 而不是 chunk.toString()：一个中文字符是 3 字节，
     // 被 TCP 分片切在两个 chunk 之间时，逐块 toString 会在边界产出替换字符 U+FFFD，
     // 然后被原样转发给 Qoder —— 表现为中文回复里偶发方块。StringDecoder 会
@@ -916,16 +913,6 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         if (d0) {
           if (typeof d0.content === 'string') emittedChars += d0.content.length;
           if (Array.isArray(d0.tool_calls)) emittedChars += d0.tool_calls.length;
-          if (Array.isArray(d0.tool_calls)) {
-            for (const tc of d0.tool_calls) {
-              if (!tc || typeof tc !== 'object') continue;
-              const i = tc.index != null ? tc.index : 0;
-              if (!toolAgg.has(i)) toolAgg.set(i, { name: '', args: '' });
-              const e = toolAgg.get(i);
-              if (tc.function && tc.function.name) e.name = tc.function.name;
-              if (tc.function && typeof tc.function.arguments === 'string') e.args += tc.function.arguments;
-            }
-          }
         }
         const fr = obj && obj.choices && obj.choices[0] && obj.choices[0].finish_reason;
         if (fr) sawFinish = true;
@@ -958,14 +945,6 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         emitVisibleFailure(res, '回复在输出中途断开了（上游正常关闭连接，但没有结束标记）', '这段回复不完整，需要的话请重发一次。');
       }
       log({ kind: 'custom-serve-end', emittedChars, sawFinish });
-      if (toolAgg.size) {
-        try {
-          const calls = [...toolAgg.entries()].sort((a, b) => a[0] - b[0])
-            .map(([i, e]) => ({ index: i, name: e.name, arguments: e.args }));
-          fs.writeFileSync(path.join(BODY_DIR, `toolcalls-${Date.now()}.json`),
-            JSON.stringify({ at: new Date().toISOString(), calls }, null, 1));
-        } catch { /* 采样失败不影响主链路 */ }
-      }
       res.end();
     });
   };
