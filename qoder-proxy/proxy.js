@@ -128,9 +128,8 @@ const LOG = path.join(DIR, 'proxy.log');
 const BODY_DIR = path.join(DIR, 'bodies');
 fs.mkdirSync(BODY_DIR, { recursive: true });
 
-// 只给排障真正需要的请求留快照。以前是所有带 body 的请求都写盘，
-// 心跳/APM/遥测每 15 秒一条，两天攒到 2 万多个文件、360MB。
-const KEEP_BODY = /agent_chat_generation|codec|wiki|codebase\/file\/upload/i;
+// 请求/响应正文快照已不再落盘（每条对话写 raw+decoded+SSE 三个文件，实测积到 51MB）。
+// 保留下面的定期清理，把历史遗留的快照按 TTL 和总大小逐步回收。
 const BODY_TTL_MS = 24 * 60 * 60 * 1000;
 // 总量兜底：TTL 只在启动后清一次的话长期运行照样无限涨（实测两天 271MB），
 // 所以除 TTL 外再给目录一个总大小上限，超了从最旧开始删。
@@ -630,17 +629,6 @@ function emitVisibleFailure(res, detail, advice) {
   } catch { /* 流已断就算了 */ }
 }
 
-function dumpWikiSample(sample) {
-  try {
-    const f = path.join(BODY_DIR, 'wiki-out-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6) + '.txt');
-    fs.writeFileSync(f, sample.text, 'utf8');
-    const m = /<documentation_structure>([\s\S]*?)<\/documentation_structure>/.exec(sample.text);
-    let jsonOk = false, err = '';
-    if (m) { try { JSON.parse(m[1].trim()); jsonOk = true; } catch (e) { err = e.message.slice(0, 90); } }
-    log({ kind: 'wiki-sample-file', file: f, chars: sample.text.length, calls: sample.calls.length, tag: !!m, jsonOk, err });
-  } catch { /* ignore */ }
-}
-
 // magpie 用 bearer token 的后缀认 agent：TokenFor(agent) = "magpie-" + agent。
 // 只发通用 token "magpie" 时，它只能退回按 User-Agent 判定；而 Qoder 的 UA 是
 // Go-http-client/1.1，magpie 把这类 HTTP 库排除在 agent 之外（libraries 表），
@@ -719,25 +707,13 @@ function pickUpstreamFor(decodedText, cfg) {
 function serveCustomModel(req, res, decodedText, cfg, rawBody) {
   const routed = pickUpstreamFor(decodedText, cfg);
   const up = routed.up;
-  // 按请求隔离采样（wiki 会并发发多个请求，用全局会串扰）
-  const sample = /"session_type"\s*:\s*"wiki"/.test(decodedText || '')
-    ? { text: '', calls: [], done: false }
-    : null;
-  if (sample) {
+  if (/"session_type"\s*:\s*"wiki"/.test(decodedText || '')) {
     log({ kind: 'wiki-request', task: (/"task_id":"([^"]*)"/.exec(decodedText) || [])[1] || '', msgs: (decodedText.match(/"role":/g) || []).length });
   }
   const messages = extractMessages(decodedText || '');
   fillExpertPrompt(messages, decodedText);
   applyMessageImages(messages);
-  if (rawBody && rawBody.length) {
-    try { fs.writeFileSync(path.join(BODY_DIR, `raw-${Date.now()}.bin`), rawBody); } catch { /* ignore */ }
-  }
   log({ kind: 'custom-serve', url: req.url, messages: messages.length, decode: lastDecodeInfo, route: routed.route });
-  if (decodedText) {
-    const dump = path.join(BODY_DIR, `decoded-${Date.now()}.json`);
-    fs.writeFileSync(dump, decodedText);
-    log({ kind: 'custom-serve-body', file: dump, chars: decodedText.length });
-  }
   if (!messages.length) {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const err = { code: 'proxy_error', message: 'no messages decoded from request body' };
@@ -807,12 +783,6 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
   if (up.extra && typeof up.extra === 'object') Object.assign(payloadObj, up.extra);
 
   const payload = JSON.stringify(payloadObj);
-  log({
-    kind: 'custom-serve-payload', messages: messages.length, images: imageUrls.length,
-    tools: forwarded.length,
-    tools_injected: forwarded.length - (Array.isArray(tools) ? tools.length : 0),
-    reasoning_effort: effort || null, max_tokens: up.maxTokens || null,
-  });
   const target = new URL(up.baseUrl.replace(/\/$/, '') + '/chat/completions');
   const transport = target.protocol === 'http:' ? http : https;
   // 直连上游偶发网络抖动（国内到 Cloudflare 的连接重置；实测 error.message 可能为空，
@@ -933,21 +903,10 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         if (fr) sawFinish = true;
         // 大块拆小再转发（见 splitLargeChunk 注释）
         for (const piece of splitLargeChunk(obj)) res.write(envelope(piece));
-        if (sample && !sample.done) {
-          const d = obj && obj.choices && obj.choices[0] && obj.choices[0].delta;
-          if (d && typeof d.content === 'string' && d.content) sample.text += d.content;
-          if (d && d.tool_calls) {
-            for (const tc of d.tool_calls) {
-              if (tc && tc.function && tc.function.name) sample.calls.push(tc.function.name);
-            }
-          }
-          if (sample.text.length > 500000) { sample.done = true; dumpWikiSample(sample); }
-        }
       }
     });
     upRes.on('end', () => {
       buffer += decoder.end();
-      if (sample && !sample.done && sample.text.length > 200) { sample.done = true; dumpWikiSample(sample); }
       // 上游回了 200 却一个字节有效内容都没有：Qoder 不会自己报错，界面永远空白。
       // 对抗测试实测：空流 / 非 JSON / choices 为空 三种都会命中。
       if (emittedChars === 0) {
@@ -959,7 +918,7 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         log({ kind: 'truncated-upstream-response', status, emittedChars });
         emitVisibleFailure(res, '回复在输出中途断开了（上游正常关闭连接，但没有结束标记）', '这段回复不完整，需要的话请重发一次。');
       }
-      log({ kind: 'custom-serve-end', emittedChars, sawFinish });
+      log({ kind: 'custom-serve-end', route: routed.route, tools: forwarded.length, emittedChars, sawFinish });
       res.end();
     });
   };
@@ -1023,17 +982,31 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
 let seq = 0;
 // 日志尺寸上限：超过就把整份挪成 proxy.log.1（旧 .1 先删），日志占用封顶两份。
 const LOG_MAX_BYTES = 10 * 1024 * 1024;
+// 批量落盘：原来每条日志都 statSync + appendFileSync（Windows 上每次开/关句柄），
+// 请求高峰期持续占事件循环。改为攒内存缓冲、250ms 写一批；退出前补刷。
+let logBuf = '';
+let logTimer = null;
+function flushLog() {
+  if (logTimer) { clearTimeout(logTimer); logTimer = null; }
+  if (!logBuf) return;
+  const chunk = logBuf;
+  logBuf = '';
+  try {
+    try {
+      if (fs.statSync(LOG).size > LOG_MAX_BYTES) {
+        try { fs.unlinkSync(LOG + '.1'); } catch { /* 没有旧档就直接挪 */ }
+        fs.renameSync(LOG, LOG + '.1');
+      }
+    } catch { /* 文件还没建，忽略 */ }
+    fs.appendFileSync(LOG, chunk);
+  } catch { /* 磁盘满/被锁时丢一批日志，不影响请求 */ }
+}
+process.on('exit', flushLog);
 function log(entry) {
   entry.at = new Date().toISOString();
   entry.id = (++seq).toString(36);
-  try {
-    const st = fs.statSync(LOG);
-    if (st.size > LOG_MAX_BYTES) {
-      try { fs.unlinkSync(LOG + '.1'); } catch { /* 没有旧档就直接挪 */ }
-      fs.renameSync(LOG, LOG + '.1');
-    }
-  } catch { /* 文件还没建，忽略 */ }
-  fs.appendFileSync(LOG, JSON.stringify(entry) + '\n');
+  logBuf += JSON.stringify(entry) + '\n';
+  if (!logTimer) logTimer = setTimeout(flushLog, 250);
   return entry.id;
 }
 
@@ -1164,19 +1137,11 @@ function forward(req, res, bodyChunks) {
     }
   }
 
-  const id = log({
-    kind: 'request', host, method: req.method, url: req.url,
-    headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, k.toLowerCase().includes('auth') || k.toLowerCase().includes('cookie') ? '<redacted>' : v])),
-    bodyLength: body.length,
-  });
-  if (body.length && KEEP_BODY.test(req.url || '')) {
-    fs.writeFileSync(path.join(BODY_DIR, `${id}-${(req.url || '').replace(/[^a-zA-Z0-9]/g, '_').slice(0, 60)}.txt`), body);
-  }
+  const id = log({ kind: 'request', host, method: req.method, url: req.url, bodyLength: body.length });
 
   const proxyReq = https.request({
     host, port: 443, path: req.url, method: req.method, headers, agent,
   }, (upRes) => {
-    log({ kind: 'response', id, status: upRes.statusCode, contentType: upRes.headers['content-type'] });
     // 响应方向同样剥掉逐跳头：上游回的 connection/keep-alive 只描述"它和我们的连接"，
     // 原样转给客户端会让客户端也断开（实测表现为 IDE 侧每请求重建连接）。
     // transfer-encoding 保留，让下游分帧与上游一致。
@@ -1185,17 +1150,7 @@ function forward(req, res, bodyChunks) {
     delete outHeaders['keep-alive'];
     delete outHeaders['proxy-connection'];
     res.writeHead(upRes.statusCode, outHeaders);
-    const capture = /text\/event-stream/i.test(String(upRes.headers['content-type'] || '')) ||
-      /agent_chat_generation/i.test(req.url || '');
-    if (capture) {
-      const file = path.join(BODY_DIR, `resp-${id}.sse`);
-      const ws2 = fs.createWriteStream(file);
-      upRes.on('data', (chunk) => ws2.write(chunk));
-      upRes.on('end', () => { ws2.end(); log({ kind: 'response-body', id, file, bytes: ws2.bytesWritten }); });
-      upRes.on('error', () => ws2.end());
-    }
     upRes.pipe(res);
-    upRes.on('end', () => log({ kind: 'response-end', id }));
   });
   proxyReq.on('error', (e) => {
     log({ kind: 'error', id, message: e.message });
@@ -1238,6 +1193,22 @@ function serveSink(req, res, host) {
   }
   res.writeHead(204, { 'content-length': '0' });
   res.end();
+}
+
+// 隧道日志按分钟汇总：每个 CONNECT 一条会在风暴时把日志打满
+// （实测 default.exp-tas.com 无退避重连，17 分钟攒了 10 万条 / 10MB）。
+const tunnelHits = new Map();
+let tunnelLogAt = 0;
+function logTunnel(host, port) {
+  const k = `${host}:${port}`;
+  tunnelHits.set(k, (tunnelHits.get(k) || 0) + 1);
+  const now = Date.now();
+  if (now - tunnelLogAt < 60000) return;
+  tunnelLogAt = now;
+  const hits = {};
+  for (const [hk, n] of tunnelHits) hits[hk] = n;
+  tunnelHits.clear();
+  log({ kind: 'tunnel', hits });
 }
 
 const mitmServer = https.createServer({
@@ -1315,7 +1286,7 @@ server.on('connect', (req, clientSocket, head) => {
   const sinkSet = sinkHostsNow();
 
   if (!mitmSet.has(host) && !sinkSet.has(host)) {
-    log({ kind: 'tunnel', host, port });
+    logTunnel(host, port);
     // transparent tunnel; optionally chained through UPSTREAM_PROXY
     if (!UPSTREAM_PROXY) {
       const up = net.connect(port, host, () => {
