@@ -658,10 +658,20 @@ function upstreamToken(key) {
 // OpenCode Go（opencode.ai/inference/go）硬性要求每个推理请求携带稳定的
 // x-opencode-session 头（400 MissingSessionID），并建议客户端用专属 UA
 // 而不是通用 HTTP 库名。代理层拿不到 Qoder 的会话概念，所以用进程级稳定 ID
-// 折中：同一进程内所有请求共用一个 ID；重启代理会换新，只影响提示词缓存
-// 命中，不影响功能。显式指定用环境变量 OPENCODE_SESSION_ID。
+// 折中：同一进程内所有请求共用一个 ID，只影响提示词缓存命中，不影响功能。
+// 显式指定用环境变量 OPENCODE_SESSION_ID；否则固化到 .opencode-session-ide
+// 文件，重启后 ID 不变，长对话缓存持续命中（与 8787 的 .opencode-session 同思路）。
+const IDE_SESSION_FILE = path.join(__dirname, '.opencode-session-ide');
 const OPENCODE_SESSION = process.env.OPENCODE_SESSION_ID
-  || ('ses_qoder_byok_' + randomUUID());
+  || (() => {
+    try {
+      const saved = fs.readFileSync(IDE_SESSION_FILE, 'utf8').trim();
+      if (/^ses_[A-Za-z0-9_-]{8,}$/.test(saved)) return saved;
+    } catch { /* 首次运行没有文件 */ }
+    const created = 'ses_qoder_byok_' + randomUUID();
+    try { fs.writeFileSync(IDE_SESSION_FILE, created + '\n', { mode: 0o600 }); } catch { /* 目录只读时退回内存值 */ }
+    return created;
+  })();
 
 function isOpenCodeUpstream(up) {
   try {
@@ -688,8 +698,27 @@ function opencodeExtraHeaders(up, cfg) {
 }
 // -----------------------------------------------------------------------
 
+// 按请求体 custom_model.model 分流到同名 profile；匹配不到回落 upstream。
+// IDE 请求不带记录 id，但所选记录的 model 字段会进请求体（sync-model 写真名）。
+function pickUpstreamFor(decodedText, cfg) {
+  const base = (cfg && cfg.upstream) || CONFIG.upstream;
+  const profiles = (cfg && cfg.profiles) || {};
+  let selected = '';
+  if (decodedText) {
+    const cm = extractJsonValue(decodedText, 'custom_model');
+    if (cm && typeof cm.model === 'string' && cm.model && cm.model !== 'local-model') selected = cm.model;
+  }
+  if (selected) {
+    for (const [name, p] of Object.entries(profiles)) {
+      if (p && p.model === selected && p.baseUrl && p.apiKey) return { up: p, route: name };
+    }
+  }
+  return { up: base, route: selected ? `fallback(${selected})` : '' };
+}
+
 function serveCustomModel(req, res, decodedText, cfg, rawBody) {
-  const up = (cfg && cfg.upstream) || CONFIG.upstream;
+  const routed = pickUpstreamFor(decodedText, cfg);
+  const up = routed.up;
   // 按请求隔离采样（wiki 会并发发多个请求，用全局会串扰）
   const sample = /"session_type"\s*:\s*"wiki"/.test(decodedText || '')
     ? { text: '', calls: [], done: false }
@@ -703,7 +732,7 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
   if (rawBody && rawBody.length) {
     try { fs.writeFileSync(path.join(BODY_DIR, `raw-${Date.now()}.bin`), rawBody); } catch { /* ignore */ }
   }
-  log({ kind: 'custom-serve', url: req.url, messages: messages.length, decode: lastDecodeInfo });
+  log({ kind: 'custom-serve', url: req.url, messages: messages.length, decode: lastDecodeInfo, route: routed.route });
   if (decodedText) {
     const dump = path.join(BODY_DIR, `decoded-${Date.now()}.json`);
     fs.writeFileSync(dump, decodedText);
@@ -790,9 +819,13 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
   // 形似 autoSelectFamily 汇总的 AggregateError，错误详情要看 e.errors）。瞬时错误且
   // 尚未收到响应头时自动重发，最多 3 次；一旦开始回传响应（流式）绝不重试，避免重复输出。
   const MAX_UPSTREAM_ATTEMPTS = 3;
+  // 上游空闲超时：连接还 ESTABLISHED 但长时间收不到任何字节（上游 / Clash 隧道被静默掐断，
+  // 没发 FIN/RST，TCP keepalive 要 2 小时才发现）——实测就是这样让 IDE 卡在"出字一半不出"。
+  // 60s 无数据即视为死连接：还没回响应头就重试，已回了一半就明确报"回复中断"。
+  const UPSTREAM_IDLE_TIMEOUT_MS = 60000;
   const isTransientUpstreamError = (e) => {
     const s = String(e && e.message) + ' ' + String(e && e.code) + ' ' + String(e && e.name);
-    if (/ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|socket hang up|AggregateError/i.test(s)) return true;
+    if (/ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|socket hang up|AggregateError|idle timeout/i.test(s)) return true;
     return Array.isArray(e && e.errors) && e.errors.length > 0;
   };
   const upstreamReqOpts = {
@@ -930,15 +963,39 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
       res.end();
     });
   };
+  let currentReq = null; // 当前在途的上游请求，客户端断开时用它做 abort
+  let idleRetries = 0;   // 空闲超时触发的重试次数，最多 1 次；用尽后直接断开交回 IDE 报错
+  const MAX_IDLE_RETRIES = 1;
   const sendUpstream = (attempt) => {
     const upstreamReq = transport.request(upstreamReqOpts, (upRes) => onUpstreamRes(upRes, attempt));
+    currentReq = upstreamReq;
+    // 空闲超时：收到任一字节（含 reasoning 流）都会重置；60s 全静默即判死连接。
+    upstreamReq.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => {
+      log({ kind: 'upstream-idle-timeout', attempt, ms: UPSTREAM_IDLE_TIMEOUT_MS, headersSent: res.headersSent });
+      upstreamReq.destroy(new Error('upstream idle timeout'));
+    });
     upstreamReq.on('error', (e) => {
       const detail = String((e && e.message) || (e && e.code) || (e && e.name) || e);
       const nested = (e && Array.isArray(e.errors)) ? e.errors.map((x) => x.code || x.message).filter(Boolean).join(',') : '';
       log({ kind: 'custom-serve-error', attempt, message: String((e && e.message) || ''), code: String((e && e.code) || (e && e.name) || ''), nested: nested || undefined });
+      // 客户端自己已经断开（IDE 里点了停止 / 重发）→ 不必重试也不必回写
+      if (res.destroyed || res.writableEnded) return;
       // 走着本地代理时连不上代理（Clash 被关/失联）→ 立即降级直连，
       // 下一次重试的 createConnection 读到的就是 null（直连），不用等探测周期。
       if (UPSTREAM_PROXY && /ECONNREFUSED/.test(String(e && e.code))) dropOutboundProxy(String(e && e.code));
+      // 空闲超时单独处理：只重试一次；用尽后不伪造 assistant 文本，直接断开这条流，
+      // 让 IDE 走它自己的错误/重试流程（与真实上游断流观感一致）。
+      if (/idle timeout/i.test(detail)) {
+        if (!res.headersSent && idleRetries < MAX_IDLE_RETRIES) {
+          idleRetries++;
+          log({ kind: 'custom-serve-retry', attempt, code: detail });
+          setTimeout(() => sendUpstream(attempt + 1), 300);
+          return;
+        }
+        log({ kind: 'upstream-idle-giveup', attempt, headersSent: res.headersSent });
+        res.destroy();
+        return;
+      }
       // 尚未收到响应头 + 瞬时网络错误 → 短间隔重发，IDE 端无感
       if (attempt < MAX_UPSTREAM_ATTEMPTS && !res.headersSent && isTransientUpstreamError(e)) {
         log({ kind: 'custom-serve-retry', attempt, code: detail });
@@ -952,6 +1009,13 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
     });
     upstreamReq.end(payload);
   };
+  // 客户端中途断开（停止/重发/关窗口）→ 立刻掐掉上游请求，避免僵尸请求继续占并发
+  res.on('close', () => {
+    if (!res.writableEnded && currentReq && !currentReq.destroyed) {
+      log({ kind: 'client-abort-upstream' });
+      currentReq.destroy();
+    }
+  });
   sendUpstream(1);
 }
 
@@ -1203,8 +1267,21 @@ const server = http.createServer((req, res) => {
     // 能力字段来自 sqlite 模型记录（sync-model.js 写入）；IDE 轮询器据此热同步，
     // 控制台切上游（自动 sync）后 3s 内生效，无需重启 IDE。
     const recs = readModelRecord();
-    const rid = (cfg && cfg.recordId) || 'model_mocktest';
+    // active 记录 id 与 admin.js activeRecordId / sync-model slug 规则一致
+    const baseId = (cfg && cfg.recordId) || 'model_mocktest';
+    const ap = cfg && cfg.activeProfile;
+    const rid = (ap && cfg.profiles && cfg.profiles[ap])
+      ? `${baseId}_${String(ap).replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'profile'}`
+      : baseId;
     const rec = Array.isArray(recs) ? recs.find((x) => x && x.id === rid) : null;
+    // 版本号=全表内容哈希（基于脱敏后的记录，IDE 写回不含 apiKey 也不会引发假变更）；
+    // IDE 轮询器见版本变化即拉 records 重载列表，自己写回内容不变 → 不会循环重载。
+    const pubRecs = Array.isArray(recs)
+      ? recs.map((r) => { const { apiKey, ...rest } = r || {}; return rest; })
+      : [];
+    const recJson = JSON.stringify(pubRecs);
+    let h = 5381;
+    for (let i = 0; i < recJson.length; i++) h = ((h * 33) ^ recJson.charCodeAt(i)) >>> 0;
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
     res.end(JSON.stringify({
       ok: true,
@@ -1220,6 +1297,8 @@ const server = http.createServer((req, res) => {
       max_input_tokens: (rec && rec.max_input_tokens) || 0,
       max_output_tokens: (rec && rec.max_output_tokens) || 0,
       thinkingConfig: (rec && rec.thinkingConfig) || null,
+      recordsVersion: recJson ? `v${h}-${recJson.length}` : '',
+      records: pubRecs,
     }));
     return;
   }

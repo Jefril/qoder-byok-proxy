@@ -306,9 +306,13 @@ node E:\Project\AI\dsh\qoder-byok\qoder-proxy\admin.js
 **回滚后要做什么**：回滚会重新打开自动更新。所以顺序是
 关自动更新 → IDE 走代理 → 应用全部补丁 → 重启 Qoder IDE。
 
-**关于多上游**：Qoder 的 `x-model-key` 请求头恒为 `custom_model`，记录 id 从不出现在请求里，
-所以代理无法按 IDE 里的模型记录分流——多上游是「存多套、切一套」，
-切换时重写 config 里的 upstream，IDE 侧不需要任何改动。
+**关于多上游**：Qoder 的 `x-model-key` 请求头恒为 `custom_model`，记录 id 从不出现在请求里。
+分流靠记录的 `model` 字段：sync-model 给每套 profile 写一条记录、`model` 写真名，
+IDE 所选记录的 model 会进请求体，代理（serveCustomModel 的 pickUpstreamFor）按它路由到对应 profile，
+匹配不到回落 config.upstream。IDE 模型选择器可直选所有 profile；
+`model` 同名的 profile 只留首条（先 active，其余按配置顺序），控制台「存多套、切一套」仍然可用，
+activeProfile 对应记录沿用 `--id`（默认 `model_mocktest`），其余为 `<id>_<profile名>`。
+控制台保存/删除 profile 后需手动跑一次 sync 或切一次 profile 才会刷新 IDE 记录。
 
 **模型记录**由同步脚本自动维护（显示名、上下文、图片、思考档位），控制台不再提供编辑入口；
 上下文长度可在「上游配置」里手动覆盖。
