@@ -61,8 +61,8 @@ function findPristineBackup() {
     /_applyByokRemoteEnabledFromResponse\(\w+\)\{const \w+=!0;/,
     /_isCustomModelSupportedByCurrentAccount\(\)\{return!0\}/,
     /\(\)=>!0\/\*qbp\*\//,
-    'shouldShowCommercialMessage(t,e){return!1;',
-    '_lm=this;setInterval',
+    /shouldShowCommercialMessage\(\w+,\w+\)\{return!1;/,
+    /_rv!==_lv|_lm=this;setInterval/,
   ];
   const awMarker = /useMemo\)\(\(\)=>!1,\[\w+\.userPlan/;
   for (const d of dirs) {
