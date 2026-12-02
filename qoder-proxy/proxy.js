@@ -873,6 +873,11 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
     let buffer = '';
     let emittedChars = 0;      // 真正转发给客户端的内容量，0 = 上游给了空响应
     let sawFinish = false;     // 上游有没有给出 finish_reason（缺了就是半截断流）
+    let finishReason = null;   // finish_reason 的具体值（stop/length/tool_calls…）
+    // 每个 tool_call 累积的 arguments 字符串（流式分片拼接），流结束时统一校验完整性。
+    // 观测措施 A：空参/残参失败（command is required 等）疑似上游中途截断参数流，
+    // 先只记录不干预，观察一段时间评估重试与 token 开支后再决定是否丢弃/重试。
+    const pendingCalls = new Map(); // index → {id, name, args} 完整 tool_call 缓冲
     // 必须用 StringDecoder 而不是 chunk.toString()：一个中文字符是 3 字节，
     // 被 TCP 分片切在两个 chunk 之间时，逐块 toString 会在边界产出替换字符 U+FFFD，
     // 然后被原样转发给 Qoder —— 表现为中文回复里偶发方块。StringDecoder 会
@@ -895,21 +900,42 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         // 统计真正发出去的内容量。上游"200 但空流 / 非 JSON / choices 为空"时
         // 这里会一直是 0 —— 那种情况 Qoder 界面上什么都不显示，必须补一条可见提示。
         const d0 = obj && obj.choices && obj.choices[0] && obj.choices[0].delta;
-        if (d0) {
-          if (typeof d0.content === 'string') emittedChars += d0.content.length;
-          if (Array.isArray(d0.tool_calls)) emittedChars += d0.tool_calls.length;
-        }
+        if (d0 && typeof d0.content === 'string') emittedChars += d0.content.length;
         const fr = obj && obj.choices && obj.choices[0] && obj.choices[0].finish_reason;
-        if (fr) sawFinish = true;
-        // 大块拆小再转发（见 splitLargeChunk 注释）
-        for (const piece of splitLargeChunk(obj)) res.write(envelope(piece));
+        if (fr) { sawFinish = true; finishReason = fr; }
+        // 方案2：tool_call 增量不再边收边转发，先缓冲完整参数再校验。
+        // 上游半途掐掉参数流时（finish 照给），残缺 JSON 到了客户端会变成
+        // INVALID_PARAMETER 空参失败，且模型下轮原样重发形成失败循环。
+        // 缓冲后流结束统一校验：完整才转发，残缺整条丢弃。
+        const tcs = d0 && d0.tool_calls;
+        if (Array.isArray(tcs)) {
+          for (const tc of tcs) {
+            const key = tc && tc.index != null ? tc.index : 0;
+            if (!pendingCalls.has(key)) pendingCalls.set(key, { id: tc.id, name: '', args: '' });
+            const slot = pendingCalls.get(key);
+            if (tc.id) slot.id = tc.id;
+            if (tc.function && tc.function.name) slot.name += String(tc.function.name);
+            if (tc.function && tc.function.arguments) slot.args += String(tc.function.arguments);
+          }
+        }
+        // 只透传文本部分（tool_calls 字段剥离，改由流结束后按校验结果补发）
+        if (d0) {
+          const clean = { ...obj, choices: [{ ...obj.choices[0], delta: { ...d0 } }] };
+          delete clean.choices[0].delta.tool_calls;
+          if (clean.choices[0].finish_reason) clean.choices[0].finish_reason = null; // finish 校验后统一补
+          for (const piece of splitLargeChunk(clean)) res.write(envelope(piece));
+        }
       }
     });
     upRes.on('end', () => {
       buffer += decoder.end();
       // 上游回了 200 却一个字节有效内容都没有：Qoder 不会自己报错，界面永远空白。
       // 对抗测试实测：空流 / 非 JSON / choices 为空 三种都会命中。
-      if (emittedChars === 0) {
+      // 纯工具调用流没有文本，emittedChars 为 0 是正常的；
+      // 把缓冲中的 tool_call 参数量一并计入，避免误报"空响应"横幅
+      let bufferedChars = 0;
+      for (const slot of pendingCalls.values()) bufferedChars += slot.args.length;
+      if (emittedChars + bufferedChars === 0) {
         log({ kind: 'empty-upstream-response', status });
         emitVisibleFailure(res, `上游返回了空响应（HTTP ${status}，没有任何内容）`,'请求已发出，但上游没有返回任何内容。检查上游服务是否正常。');
       } else if (!sawFinish) {
@@ -918,7 +944,39 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         log({ kind: 'truncated-upstream-response', status, emittedChars });
         emitVisibleFailure(res, '回复在输出中途断开了（上游正常关闭连接，但没有结束标记）', '这段回复不完整，需要的话请重发一次。');
       }
-      log({ kind: 'custom-serve-end', route: routed.route, tools: forwarded.length, emittedChars, sawFinish });
+      // 方案2核心：流结束后统一校验缓冲的 tool_call 参数完整性。
+      // 完整 → 按序补发给客户端，再补 finish；残缺 → 丢弃该条 tool_call。
+      let brokenArgs = 0;
+      const validCalls = [];
+      for (const [key, slot] of [...pendingCalls.entries()].sort((a, b) => a[0] - b[0])) {
+        let ok = false;
+        try { JSON.parse(slot.args); ok = true; } catch {}
+        if (ok && slot.args.trim()) validCalls.push({ key, slot }); else brokenArgs += 1;
+      }
+      if (brokenArgs > 0) {
+        // 有残缺参数：不补 finish，直接断流。客户端只看到文本半句话，
+        // 不会有残缺 tool_call 触发 INVALID_PARAMETER 失败循环。
+        log({ kind: 'truncated-tool-call', route: routed.route, finishReason, emittedChars, toolCalls: pendingCalls.size, brokenArgs, action: 'dropped-no-finish' });
+        res.end();
+        return;
+      }
+      if (validCalls.length) {
+        // 参数完整（或没有 tool_call）：补发攒好的 tool_call（拆 64KB 小片）+ finish
+        for (const { key, slot } of validCalls) {
+          emittedChars += slot.args.length;
+          res.write(envelope({
+            id: 'byok-tc', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: 'byok',
+            choices: [{ index: 0, delta: { tool_calls: [{ index: key, type: 'function', function: { name: slot.name, arguments: slot.args } }] }, finish_reason: null }],
+          }));
+        }
+        const fin = { choices: [{ index: 0, delta: {}, finish_reason: finishReason || 'tool_calls' }] };
+        for (const piece of splitLargeChunk(fin)) res.write(envelope(piece));
+      } else if (sawFinish) {
+        // 纯文本流：补上被扣下的 finish
+        const fin = { choices: [{ index: 0, delta: {}, finish_reason: finishReason }] };
+        for (const piece of splitLargeChunk(fin)) res.write(envelope(piece));
+      }
+      log({ kind: 'custom-serve-end', route: routed.route, tools: forwarded.length, emittedChars, sawFinish, finishReason, brokenArgs });
       res.end();
     });
   };
