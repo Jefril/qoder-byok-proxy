@@ -66,9 +66,11 @@ function findPristineBackup() {
     /_rv!==_lv|_lm=this;setInterval/,
   ];
   const awMarker = /useMemo\)\(\(\)=>!1,\[\w+\.userPlan/;
+  const mainMarker = /doCheckForUpdates\(\w\)\{return;\/\*qbn\*\//;
   for (const d of dirs) {
     const wbB = path.join(d, 'workbench.desktop.main.js');
     const awB = path.join(d, 'agents-window.desktop.main.js');
+    const mainB = path.join(d, 'main.js');
     if (!fs.existsSync(wbB)) continue;
     let dirty = false;
     const wbText = fs.readFileSync(wbB, 'utf8');
@@ -76,6 +78,7 @@ function findPristineBackup() {
       if (m instanceof RegExp ? m.test(wbText) : wbText.includes(m)) { dirty = true; break; }
     }
     if (!dirty && fs.existsSync(awB) && awMarker.test(fs.readFileSync(awB, 'utf8'))) dirty = true;
+    if (!dirty && fs.existsSync(mainB) && mainMarker.test(fs.readFileSync(mainB, 'utf8'))) dirty = true;
     if (!dirty) return d;
   }
   return null;
@@ -95,6 +98,7 @@ function main() {
 
   const wb = path.join(APP, Q.WB_REL);
   const aw = path.join(APP, Q.AW_REL);
+  const mainJs = path.join(APP, Q.MAIN_REL);
   if (!fs.existsSync(wb)) { Log(`ABORT: no workbench bundle under ${ROOT}`); Log('REVERT-ALL FAILED'); process.exit(2); }
   if (!fs.existsSync(aw)) { Log(`ABORT: no agents-window bundle under ${ROOT}`); Log('REVERT-ALL FAILED'); process.exit(2); }
   Log('bundle ok: both present');
@@ -126,7 +130,7 @@ function main() {
   Log(`stop proxy: pkill exit=${r.status}`);   // 1 = 没有匹配进程，正常
 
   // ---- 2. restore pristine bundles ----
-  for (const [name, dst] of [['workbench.desktop.main.js', wb], ['agents-window.desktop.main.js', aw]]) {
+  for (const [name, dst] of [['workbench.desktop.main.js', wb], ['agents-window.desktop.main.js', aw], ['main.js', mainJs]]) {
     const src = path.join(backupDir, name);
     if (!fs.existsSync(src)) { Log(`SKIP missing backup ${name}`); continue; }
     fs.copyFileSync(src, dst);

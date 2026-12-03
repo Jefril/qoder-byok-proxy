@@ -52,6 +52,7 @@ function Log(m) {
 
 const wb = APP ? path.join(APP, Q.WB_REL) : '';
 const aw = APP ? path.join(APP, Q.AW_REL) : '';
+const mainJs = APP ? path.join(APP, Q.MAIN_REL) : '';
 const wbHtml = APP ? path.join(APP, Q.WB_HTML_REL) : '';
 const awHtml = APP ? path.join(APP, Q.AW_HTML_REL) : '';
 
@@ -81,7 +82,8 @@ function stepBackup() {
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15); // 到秒，避免同秒冲突加一位
   const dir = path.join(REPO, '_qoder_byok_backup', stamp);
   if (!DRY) fs.mkdirSync(dir, { recursive: true });
-  for (const f of [wb, aw]) {
+  for (const f of [wb, aw, mainJs]) {
+    if (!fs.existsSync(f)) continue;
     if (!DRY) fs.copyFileSync(f, path.join(dir, path.basename(f)));
   }
   Log(`backup ok: ${dir}`);
@@ -253,6 +255,25 @@ function stepExperts() {
   Log('experts DONE');
 }
 
+// no-update：主进程 main.js 的 4 个平台变体 UpdateService 全部短路
+// doCheckForUpdates，更新链（检查→提示→下载→解压）源头断掉。
+// 实测 IDE 下载器自带 DNS 且不走系统代理，hosts/Clash 拦不住，只能代码层禁。
+function stepNoUpdate() {
+  if (!fs.existsSync(mainJs)) { Log('no-update: main.js missing, skip'); return; }
+  const t = fs.readFileSync(mainJs, 'utf8');
+  if (/doCheckForUpdates\(\w\)\{return;\/\*qbn\*\//.test(t)) {
+    Log('main.js :: no-update already applied');
+    return;
+  }
+  const re = /doCheckForUpdates\((\w)\)\{/g;
+  const hits = (t.match(re) || []).length;
+  if (hits === 0) throw new Error('no-update: anchor absent in main.js');
+  if (hits > 8) throw new Error(`no-update: unexpected anchor count ${hits}`);
+  writeFileIfChanged(mainJs, t.replace(re, (_m, v) => `doCheckForUpdates(${v}){return;/*qbn*/`), Log);
+  Log(`no-update patched (${hits} impls)`);
+  Log('no-update DONE');
+}
+
 function stepChecksums() {
   const relKeys = {
     'vs/workbench/workbench.desktop.main.js': wb,
@@ -265,7 +286,7 @@ function stepChecksums() {
 }
 
 function stepSyntaxCheck() {
-  for (const f of [wb, aw]) {
+  for (const f of [wb, aw, mainJs]) {
     const r = spawnSync(process.execPath, ['--check', f], { encoding: 'utf8' });
     Log(`syntax ${path.basename(f)}: exit=${r.status}`);
     if (r.status !== 0) throw new Error(`syntax check failed: ${path.basename(f)}`);
@@ -339,6 +360,7 @@ function main() {
     ['live-model', stepLiveModel],
     ['live-name-fix', stepLiveFix],
     ['experts', stepExperts],
+    ['no-update', stepNoUpdate],
     ['checksums', stepChecksums],
     ['syntax', stepSyntaxCheck],
     ['resign', stepResign],

@@ -15,6 +15,8 @@ const APP_SUB = IS_MAC ? path.join('Contents', 'Resources', 'app') : path.join('
 // 相对 app 目录的 bundle 路径（workbench / agents-window 两套渲染进程）
 const WB_REL = path.join('out', 'vs', 'workbench', 'workbench.desktop.main.js');
 const AW_REL = path.join('out', 'lingma', 'agents-window', 'agents-window.desktop.main.js');
+// 主进程 bundle（no-update 补丁目标）
+const MAIN_REL = path.join('out', 'main.js');
 // live-model 补丁要动的两个 html（CSP）
 const WB_HTML_REL = path.join('out', 'vs', 'code', 'electron-browser', 'workbench', 'workbench.html');
 const AW_HTML_REL = path.join('out', 'lingma', 'agents-window', 'electron-browser', 'agents-window.html');
@@ -166,7 +168,7 @@ function fixChecksums(appDir, relKeys, log) {
 }
 
 module.exports = {
-  IS_MAC, APP_SUB, WB_REL, AW_REL, WB_HTML_REL, AW_HTML_REL,
+  IS_MAC, APP_SUB, WB_REL, AW_REL, MAIN_REL, WB_HTML_REL, AW_HTML_REL,
   appDirOf, looksLikeIdeRoot, userDataDir, argvJsonCandidates,
   stopIde, checksumB64, fixChecksums,
 };
