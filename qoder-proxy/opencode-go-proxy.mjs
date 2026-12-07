@@ -36,6 +36,8 @@ const __dirname = pathmod.dirname(fileURLToPath(import.meta.url));
 const UPSTREAM_HOST = "opencode.ai";
 const PORT = Number(process.env.PORT || 8787);
 const HOST = "127.0.0.1";
+// 60s 无任何字节判死：上游隧道会无 FIN/RST 静默掐断，不设超时客户端永远挂起
+const UPSTREAM_IDLE_TIMEOUT_MS = 60 * 1000;
 
 const CONFIG_PATH = pathmod.join(__dirname, "config.json");
 function loadConfig() {
@@ -401,10 +403,14 @@ function readBody(req) {
 // 发上游请求：响应头一到就 resolve，响应体由调用方 pipe。
 // 网络错误且尚未收到响应头时整包重发，最多 3 次（body 已在内存，重发无需 tee）。
 const MAX_ATTEMPTS = 3;
-function sendUpstream(body, upPath, search, method, headers) {
+// 空闲超时重试上限：与 proxy.js (8788) 同口径，只重发 1 次
+const MAX_IDLE_RETRIES = 1;
+function sendUpstream(body, upPath, search, method, headers, onIdleStream) {
   return new Promise((resolve, reject) => {
     let attempt = 0;
     let settled = false;
+    let idleRetries = 0;
+    let idlePending = false;
     const done = (fn, v) => { if (!settled) { settled = true; fn(v); } };
 
     const attach = () => {
@@ -412,9 +418,37 @@ function sendUpstream(body, upPath, search, method, headers) {
       const r = https.request({
         host: UPSTREAM_HOST, port: 443, path: upPath + search, method, headers, agent: upstreamAgent,
       });
-      r.on("response", (upRes) => done(resolve, upRes));
+      r.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => {
+        if (!settled) {
+          // 响应头未到：整包重发一次，用尽则报错回给客户端
+          if (idleRetries < MAX_IDLE_RETRIES) {
+            idleRetries++;
+            idlePending = true;
+            console.error(`[idle-retry ${idleRetries}/${MAX_IDLE_RETRIES}] ${new Date().toISOString()} 上游 ${UPSTREAM_IDLE_TIMEOUT_MS}ms 无响应，重发`);
+            try { r.destroy(); } catch { /* ignore */ }
+            setTimeout(() => { if (!settled) attach(); }, 300);
+            return;
+          }
+          console.error(`${new Date().toISOString()} 上游空闲超时（响应头未到，重试用尽）`);
+          try { r.destroy(); } catch { /* ignore */ }
+          return done(reject, new Error("upstream idle timeout"));
+        }
+        // 已在流式输出：由调用方断流（需能记进请求日志）
+        if (onIdleStream) onIdleStream();
+      });
+      r.on("response", (upRes) => {
+        // 429 瞬时过载：丢弃错误体退避重发，与 proxy.js (8788) 同口径；
+        // 次数用尽仍 429 则原样透传给客户端
+        if (upRes.statusCode === 429 && attempt < MAX_ATTEMPTS) {
+          console.error(`[429-retry ${attempt}/${MAX_ATTEMPTS}] ${new Date().toISOString()} 上游限流，${800 * attempt}ms 后重发`);
+          upRes.resume();
+          setTimeout(() => { if (!settled) attach(); }, 800 * attempt);
+          return;
+        }
+        done(resolve, upRes);
+      });
       r.on("error", (err) => {
-        if (settled) return;
+        if (settled || idlePending) return;
         const code = err?.code || err?.message || String(err);
         if (outboundProxy && /ECONNREFUSED/.test(String(code))) dropOutboundProxy(String(code));
         const transient = /ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|timeout|EPIPE|socket hang up/i.test(code);
@@ -435,7 +469,7 @@ function sendUpstream(body, upPath, search, method, headers) {
 
 // 响应嗅探：统计 TTFB、输出量、上游 usage（prompt/cached/completion/reasoning），
 // 每条请求记一行日志。流式响应边转发边解析，拿不到 usage 时按字符数估算 tok/s。
-function attachUsageLog(upstream, req, pathname, t0, res, sessionInfo) {
+function attachUsageLog(upstream, req, pathname, t0, res, sessionInfo, isIdleKilled) {
   const decoder = new StringDecoder("utf8");
   let sniffBuf = "";
   let ttfb = 0;
@@ -499,7 +533,7 @@ function attachUsageLog(upstream, req, pathname, t0, res, sessionInfo) {
     if (out != null) parts.push(`out=${out}`);
     if (reason) parts.push(`reason=${reason}`);
     if (tps) parts.push(tps);
-    if (aborted) parts.push("(client-abort)");
+    if (aborted) parts.push(isIdleKilled && isIdleKilled() ? "(upstream-idle)" : "(client-abort)");
     if (sessionInfo) parts.push(`ses=${sessionInfo.src}:${String(sessionInfo.id).slice(-6)}`);
     parts.push(outboundProxy ? `via=proxy:${outboundProxy.port}` : "via=direct");
     logLine(parts.join(" "));
@@ -573,7 +607,14 @@ const server = http.createServer(async (req, res) => {
     // 网络层偶发抖动（直连或经代理皆可能）由 sendUpstream 内部重试，
     // 最多 3 次、递增间隔，拿到响应头即视为成功。HTTP 4xx/5xx 不属于网络错误，不重试。
     const t0 = Date.now();
-    const upstream = await sendUpstream(body, upPath, incoming.search, req.method, headers);
+    let idleKilled = false;
+    const upstream = await sendUpstream(body, upPath, incoming.search, req.method, headers, () => {
+      if (idleKilled) return;
+      idleKilled = true;
+      console.error(`${new Date().toISOString()} 上游流式空闲超时，断开下游连接`);
+      try { res.destroy(); } catch { /* ignore */ }
+      try { upstream.destroy(); } catch { /* ignore */ }
+    });
 
     // 透传状态码与安全响应头（node:https 的 headers 是普通对象）
     const resHeaders = {};
@@ -581,12 +622,16 @@ const server = http.createServer(async (req, res) => {
       if (!HOP_HEADERS.has(k.toLowerCase())) resHeaders[k] = Array.isArray(v) ? v.join(", ") : v;
     }
     res.writeHead(upstream.statusCode || 502, resHeaders);
-    attachUsageLog(upstream, req, incoming.pathname, t0, res, sessionInfo);
+    attachUsageLog(upstream, req, incoming.pathname, t0, res, sessionInfo, () => idleKilled);
 
     // 流式转发（兼容 SSE 流式输出；客户端断开时 pipe 自动清理）。
     // 响应流中途断开时主动销毁客户端连接，避免 res 永远挂着。
     upstream.on("error", () => { try { res.destroy(); } catch { /* ignore */ } });
     upstream.pipe(res);
+    // 客户端中途断开 → 掐掉上游，避免僵尸请求继续占下载
+    res.on("close", () => {
+      if (!res.writableEnded) { try { upstream.destroy(); } catch { /* ignore */ } }
+    });
   } catch (err) {
     const code = err?.code || err?.message || String(err);
     console.error(`${new Date().toISOString()} 代理请求失败: ${code}`);
