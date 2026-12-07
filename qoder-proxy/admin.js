@@ -53,7 +53,9 @@ function detectRootFromProcess() {
       const lines = (r.stdout || '').split('\n')
         .filter((l) => /Qoder.*IDE\.app\/Contents\/MacOS/.test(l));
       for (const line of lines) {
-        const m = /(^|\s)(\/[^\s]*Qoder[^/\s]*IDE\.app)/.exec(line);
+        // CN 版路径含空格（Qoder CN IDE.app），不能用 [^\s] 匹配 app 目录；
+        // 非贪婪停在第一个 .app/Contents/MacOS，Helper 行会因 looksLikeIdeRoot 被滤掉
+        const m = /(^|\s)(\/.+?\.app)\/Contents\/MacOS/.exec(line);
         if (m && looksLikeIdeRoot(m[2])) return m[2];
       }
       return null;
@@ -831,7 +833,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/sync' && req.method === 'POST') {
-      return send(200, { ok: true, sync: syncRecord() });
+      // IDE 运行时写 state.vscdb 会被 IDE 退出时的内存状态覆盖，前端据此提示
+      return send(200, { ok: true, sync: syncRecord(), ideRunning: !!detectRootFromProcess() });
     }
 
     // ---- 多套上游：Qoder 的 x-model-key 是常量 custom_model，无法按记录分流，

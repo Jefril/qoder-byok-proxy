@@ -195,8 +195,9 @@ export default {
           toast.success('代理已重启');
         } else if (act === 'sync') {
           lock('同步中…');
-          await actions.syncRecord();
-          toast.success('模型记录已同步');
+          const r = await actions.syncRecord();
+          if (r && r.ideRunning) toast.warning('已写入，但 IDE 正在运行：IDE 退出时可能用内存状态覆盖本次写入，建议退出 IDE 后再同步一次');
+          else toast.success('模型记录已同步');
         } else if (act === 'reset-setup') {
           await api.resetSetup();
           await actions.loadStatus();

@@ -949,9 +949,19 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
       let brokenArgs = 0;
       const validCalls = [];
       for (const [key, slot] of [...pendingCalls.entries()].sort((a, b) => a[0] - b[0])) {
-        let ok = false;
-        try { JSON.parse(slot.args); ok = true; } catch {}
-        if (ok && slot.args.trim()) validCalls.push({ key, slot }); else brokenArgs += 1;
+        let parsed = null;
+        try { parsed = JSON.parse(slot.args); } catch {}
+        if (parsed && slot.args.trim()) {
+          // Read 带 pages 却非 PDF：客户端报参数错误且模型会原样重发形成失败循环，
+          // 摘掉 pages 保住调用本身（合法 JSON 但字段错位，残缺校验拦不住）
+          if (parsed.pages != null
+            && !(typeof parsed.file_path === 'string' && /\.pdf$/i.test(parsed.file_path.trim()))) {
+            delete parsed.pages;
+            slot.args = JSON.stringify(parsed);
+            log({ kind: 'read-pages-stripped', file_path: parsed.file_path });
+          }
+          validCalls.push({ key, slot });
+        } else brokenArgs += 1;
       }
       if (brokenArgs > 0) {
         // 有残缺参数：不补 finish，直接断流。客户端只看到文本半句话，
@@ -1309,6 +1319,7 @@ const server = http.createServer((req, res) => {
       ? recs.map((r) => { const { apiKey, ...rest } = r || {}; return rest; })
       : [];
     const recJson = JSON.stringify(pubRecs);
+    const hasRecords = Array.isArray(recs) && recs.length > 0;
     let h = 5381;
     for (let i = 0; i < recJson.length; i++) h = ((h * 33) ^ recJson.charCodeAt(i)) >>> 0;
     res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
@@ -1326,7 +1337,9 @@ const server = http.createServer((req, res) => {
       max_input_tokens: (rec && rec.max_input_tokens) || 0,
       max_output_tokens: (rec && rec.max_output_tokens) || 0,
       thinkingConfig: (rec && rec.thinkingConfig) || null,
-      recordsVersion: recJson ? `v${h}-${recJson.length}` : '',
+      // 空记录时版本必须置空：IDE 轮询器见非空版本就会把 records 写回 storage，
+      // 若 DB 瞬时锁冲突读到 null，空列表会被广播并被 IDE 写回，模型全丢
+      recordsVersion: hasRecords ? `v${h}-${recJson.length}` : '',
       records: pubRecs,
     }));
     return;
