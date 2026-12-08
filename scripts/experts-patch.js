@@ -104,8 +104,9 @@ const ALL_PATCHES = [
     id: 'P12',
     desc: 'RepoWiki 商业门控：去掉「当前版本无法生成」的拦截，让生成按钮可用',
     // 负向预查保证幂等：已经打过（紧跟 return!1）的不再重复插入
-    find: /static shouldShowCommercialMessage\((\w+),(\w+)\)\{(?!return!1)/g,
-    repl: (_m, a, b) => `static shouldShowCommercialMessage(${a},${b}){return!1;`,
+    // 1.42.1 新构建改三参数(i,e,t=!0)，兼容两参/三参，原样保留签名只换函数体
+    find: /static shouldShowCommercialMessage\((\w+,\w+(?:,\w+=!0)?)\)\{(?!return!1)/g,
+    repl: (_m, args) => `static shouldShowCommercialMessage(${args}){return!1;`,
   },
 ];
 
