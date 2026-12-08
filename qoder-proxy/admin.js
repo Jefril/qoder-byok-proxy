@@ -350,7 +350,8 @@ const PATCH_FIND = {
   P6: /(\w+)=!c&&(\w+)\((\w+)\);(?=!\w+\.some\()/g,
   // 新旧两种写法都认：旧版直接 return(await ...)，新版先存局部变量并多一道 isBlockedExpertsModel
   P13: /isModelConfigAvailable\((\w+),(\w+)\)\{[^}]*?_isDisabledByStrategy\(\w+\)\)\}/g,
-  P12: /static shouldShowCommercialMessage\((\w+),(\w+)\)\{(?!return!1)/g,
+  // 1.42.1 新构建三参数(i,e,t=!0)，两参/三参都认
+  P12: /static shouldShowCommercialMessage\((\w+,\w+(?:,\w+=!0)?)\)\{(?!return!1)/g,
 };
 
 // 两个 bundle 各 ~53MB，每次状态请求都跑 10 条正则会非常慢（曾导致 /api/status 超时）。
@@ -387,7 +388,7 @@ function patchStatus() {
   const live = bundleMarkers(bundleWb(), [/_rv!==_lv|_lm=this;setInterval/]);
   // P12：RepoWiki 商业门控被去掉
   // repowiki：P12 产物参数名随构建混淆（t,e / i,e 都见过），用变量无关正则
-  const repowiki = bundleMarkers(bundleWb(), [/shouldShowCommercialMessage\(\w+,\w+\)\{return!1;/]);
+  const repowiki = bundleMarkers(bundleWb(), [/shouldShowCommercialMessage\(\w+,\w+(?:,\w+=!0)?\)\{return!1;/]);
   // 每条补丁的独立开关（config.json 的 patches 字段；未配置=启用）
   let toggles = {};
   try { toggles = loadConfig().patches || {}; } catch { toggles = {}; }

@@ -50,10 +50,10 @@ class App {
     
     // 渲染侧边栏
     this.renderSidebar();
-    
-    // 先加载数据，再渲染视图 —— 顺序反了会导致首屏渲染时 status 为 null，
-    // 状态概览直接空白（刷新后"组件消失"就是这个原因）
-    await this.loadInitialData();
+
+    // 先渲染视图骨架再拉数据：loadInitialData 里的 /api/models 会等上游网关响应
+    //（最长 6s），以前 await 它会卡住整个首屏。各视图都有骨架屏 + 订阅更新。
+    this.loadInitialData();
     
     // 侧边栏高亮跟随当前视图（刷新、hash 变化、快捷键都会更新）
     subscribe('currentView', (v) => this.updateActiveItem(v));
@@ -80,7 +80,7 @@ class App {
   renderSidebar() {
     const menuItems = [
       { id: 'overview', label: '状态概览', icon: Icon.chart },
-      { id: 'upstream', label: '上游配置', icon: Icon.settings },
+      { id: 'upstream', label: '模型配置', icon: Icon.settings },
       { id: 'models',   label: '模型能力', icon: Icon.cpu },
       { id: 'patches',  label: '补丁管理', icon: Icon.zap },
       { id: 'logs',     label: '日志',     icon: Icon.file },
@@ -218,12 +218,11 @@ class App {
     const updateTopbar = () => {
       if (!topbarStatus || !state.status) return;
       
-      const { proxy, ide, patches, config } = state.status;
+      const { proxy, ide, patches } = state.status;
       const proxyUp = proxy?.running;
       const ideOn = !!ide?.httpProxy;
       const patched = patches?.byok && patches?.live;
-      const modelName = config?.upstream?.displayName || '未配置';
-      
+
       topbarStatus.innerHTML = `
         <span class="badge ${proxyUp ? 'badge--success' : 'badge--danger'}">
           <span class="badge__dot"></span>
@@ -237,7 +236,6 @@ class App {
           <span class="badge__dot"></span>
           补丁 ${patched ? '已应用' : '缺失'}
         </span>
-        <span class="badge">${modelName}</span>
       `;
     };
     

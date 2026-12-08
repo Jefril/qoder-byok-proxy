@@ -107,9 +107,8 @@ export default {
       return;
     }
 
-    const { proxy, ide, patches, config } = state.status;
+    const { proxy, ide, patches } = state.status;
     const patched = !!(patches?.byok && patches?.live);
-    const model = config?.upstream?.displayName || config?.upstream?.model || '未配置';
 
     el.innerHTML = [
       StatCard({
@@ -134,14 +133,11 @@ export default {
         meta: Badge({ text: patched ? '正常' : '需要应用', variant: patched ? 'success' : 'warning' }),
       }),
       StatCard({
-        label: '当前模型',
-        value: `<span title="${esc(model)}">${esc(model)}</span>`,
-        valueClass: 'stat-card__value--model',
+        label: '模型配置',
+        value: `${(state.profiles || []).length} 套`,
         icon: Icon.cpu,
         iconVariant: 'violet',
-        meta: config?.upstream?.reasoningEffort
-          ? Badge({ text: `思考 ${config.upstream.reasoningEffort}`, variant: 'info', dot: false })
-          : '<span class="text-xs">未设置思考等级</span>',
+        meta: Badge({ text: '在 Qoder 里选用', variant: 'default', dot: false }),
       }),
     ].join('');
   },
@@ -266,7 +262,6 @@ export default {
           <div class="flex flex-col gap-2">
             <button class="btn btn--primary w-full" data-act="ide-on">${Icon.arrowRight}<span>IDE 走代理</span></button>
             <button class="btn w-full" data-act="ide-off">${Icon.ban}<span>恢复原始（不设代理）</span></button>
-            <button class="btn w-full" data-act="go-upstream">${Icon.cpu}<span>切换模型（上游配置）</span></button>
           </div>
         `,
       }),
@@ -295,8 +290,6 @@ export default {
           el.innerHTML = '处理中…';
           await actions.setIdeProxy(null);
           toast.success('IDE 已恢复为不设代理');
-        } else if (act === 'go-upstream') {
-          window.location.hash = 'upstream';
         } else if (act === 'refresh') {
           el.innerHTML = '刷新中…';
           await actions.loadInitialData();

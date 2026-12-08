@@ -1,8 +1,8 @@
 /**
  * Qoder BYOK 控制台 - 模型能力（只读参考）
  *
- * 定位：只看「某个上游里有哪些模型、各支持什么」，不负责切换。
- * 切换模型属于「上游配置」——模型是当前上游的一个字段。
+ * 定位：只看「某套配置里有哪些模型、各支持什么」，不负责切换。
+ * 模型统一在 Qoder（IDE / Desktop）里直接选用。
  */
 
 import { state, actions, subscribe } from '../store.js';
@@ -22,24 +22,24 @@ export default {
     container.innerHTML = `
       <div class="page-header">
         <h1 class="page-header__title">模型能力</h1>
-        <p class="page-header__desc">对比各模型能力，决定用哪个。切换请到「上游配置」</p>
+        <p class="page-header__desc">对比各配置里有哪些模型、各支持什么能力</p>
       </div>
 
       <div id="m-head" class="mb-5"></div>
       <div id="m-table"></div>
     `;
 
-    const active = state.activeProfile || state.status?.config?.activeProfile || '';
-    this.profile = active;
-    try {
-      await actions.loadModels(active);
-    } catch {
-      /* 表格里显示错误 */
-    }
-
+    // 默认查看第一套配置
+    this.profile = this.profile || (state.profiles || [])[0]?.name || '';
     this.renderHead();
     this.renderTable();
     this.setupSubscriptions();
+    if (this.profile) this.refreshModels();
+  },
+
+  /** 后台拉模型列表，回来靠订阅重渲染表格 */
+  refreshModels() {
+    return actions.loadModels(this.profile).catch(() => { /* 表格里显示错误 */ });
   },
 
   setupSubscriptions() {
@@ -51,58 +51,53 @@ export default {
         this.renderHead();
         this.renderTable();
       }),
-      subscribe('profiles', () => this.renderHead())
+      subscribe('profiles', () => {
+        // 首次渲染时配置列表还没到，到了之后默认选第一套并拉模型
+        const first = (state.profiles || [])[0]?.name || '';
+        if (!this.profile && first) {
+          this.profile = first;
+          this.refreshModels();
+        }
+        this.renderHead();
+      })
     );
   },
 
   models() { return state.models || []; },
-  current() { return state.status?.config?.upstream || {}; },
   profiles() { return state.profiles || []; },
-  activeName() { return state.activeProfile || state.status?.config?.activeProfile || ''; },
 
-  /* ---------- 一张卡：当前生效 + 数据来源 ---------- */
+  /* ---------- 一张卡：数据来源 ---------- */
   renderHead() {
     const el = document.getElementById('m-head');
     if (!el) return;
 
     if (!state.status) {
-      el.innerHTML = Card({ icon: Icon.cpu, iconVariant: 'accent', title: '当前模型', children: '<div class="skeleton skeleton--text" style="width:45%"></div>' });
+      el.innerHTML = Card({ icon: Icon.cpu, iconVariant: 'accent', title: '模型数据来源', children: '<div class="skeleton skeleton--text" style="width:45%"></div>' });
       return;
     }
 
-    const up = this.current();
-    const m = this.models().find((x) => x.id === up.model);
     const list = this.profiles();
-    const active = this.activeName();
-    const sel = this.profile || active;
+    const sel = this.profile || list[0]?.name || '';
     const viewing = list.find((p) => p.name === sel);
-    const isActive = sel === active;
 
     el.innerHTML = Card({
       icon: Icon.cpu,
       iconVariant: 'accent',
-      title: '当前生效模型',
-      subtitle: `上下文 ${fmt(up.contextLength || m?.context)} · 输出 ${fmt(up.maxTokens || m?.output)} · 思考 ${up.reasoningEffort || '关闭'}`,
-      headerExtra: `<a class="btn btn--sm" href="#upstream">${Icon.arrowRight}<span>去上游配置切换</span></a>`,
+      title: '模型数据来源',
+      subtitle: `上下文 ${fmt(viewing?.contextLength)} · 输出 ${fmt(viewing?.maxTokens)} · 思考 ${viewing?.reasoningEffort || '关闭'}`,
       bodyClass: 'card__body--tight',
       children: `
-        <div class="flex items-center gap-2 flex-wrap mb-4">
-          <span style="font-family:var(--font-mono);font-size:17px;font-weight:var(--weight-bold);letter-spacing:-.02em">
-            ${esc(up.displayName || up.model || '未设置')}
-          </span>
-          <span class="chip">${esc(up.model || '-')}</span>
-        </div>
-
         <div class="flex items-end gap-3 flex-wrap">
           <div style="flex:1;min-width:220px">
-            <label class="field__label" for="m-profile">查看哪个上游的模型</label>
+            <label class="field__label" for="m-profile">查看哪个配置的模型</label>
             <select class="field__select" id="m-profile">
-              ${list.map((p) => `<option value="${esc(p.name)}" ${p.name === sel ? 'selected' : ''}>${esc(p.name)}${p.name === active ? '（当前生效）' : ''}</option>`).join('')}
+              ${list.length
+                ? list.map((p) => `<option value="${esc(p.name)}" ${p.name === sel ? 'selected' : ''}>${esc(p.name)}</option>`).join('')
+                : '<option value="">— 还没有配置 —</option>'}
             </select>
           </div>
           <div class="flex items-center gap-2" style="padding-bottom:9px">
             <span class="chip">${esc(viewing?.baseUrl || '未设置地址')}</span>
-            ${isActive ? '' : '<span class="badge badge--warning"><span class="badge__dot"></span>仅浏览</span>'}
           </div>
         </div>
       `,
@@ -121,10 +116,7 @@ export default {
 
     const all = this.models();
     const list = this.filtered();
-    const curModel = this.current().model;
-    const active = this.activeName();
-    const viewing = this.profile || active;
-    const isActive = viewing === active;
+    const viewing = this.profile || (state.profiles || [])[0]?.name || '';
 
     const toolbar = `
       <div class="flex items-center gap-2">
@@ -156,7 +148,7 @@ export default {
       icon: Icon.box,
       iconVariant: 'violet',
       title: '模型列表',
-      subtitle: `来自「${esc(viewing)}」· ${list.length} / ${all.length} 个${isActive ? '' : ' · 非当前生效，仅浏览'}`,
+      subtitle: `来自「${esc(viewing || '未选择')}」· ${list.length} / ${all.length} 个`,
       headerExtra: toolbar,
       bodyClass: 'card__body--flush',
       children: Table({
@@ -169,7 +161,6 @@ export default {
           { label: '思考档位', key: 'levels', width: '200px' },
         ],
         rows: list.map((m) => {
-          const isCur = isActive && m.id === curModel;
           const caps = [
             m.vision ? Badge({ text: '图片', variant: 'info', dot: false }) : '',
             m.reasoning ? Badge({ text: '推理', variant: 'warning', dot: false }) : '',
@@ -181,7 +172,6 @@ export default {
               <div style="min-width:0">
                 <div style="font-weight:var(--weight-semibold);display:flex;align-items:center;gap:8px">
                   <span class="text-truncate" title="${esc(m.name || m.id)}">${esc(m.name || m.id)}</span>
-                  ${isCur ? '<span class="badge badge--success"><span class="badge__dot"></span>当前</span>' : ''}
                 </div>
                 <div class="text-xs text-muted text-mono text-truncate" title="${esc(m.id)}" style="margin-top:2px">${esc(m.id)}</div>
               </div>
@@ -192,7 +182,7 @@ export default {
             levels: `<div class="flex gap-1 flex-wrap">${(m.levels || []).length
               ? m.levels.map((lv) => `<span class="chip">${esc(lv)}</span>`).join(' ')
               : '<span class="text-muted text-xs">不支持</span>'}</div>`,
-            _cls: isCur ? 'tr--current' : '',
+            _cls: '',
           };
         }),
       }),
@@ -250,18 +240,19 @@ export default {
       const btn = e.target.closest('[data-m]');
       if (!btn) return;
       if (!document.getElementById('m-table')) return;
-      if (btn.dataset.m !== 'refresh') return;
 
-      btn.disabled = true;
-      try {
-        await actions.loadModels(this.profile || this.activeName());
-        this.renderHead();
-        this.renderTable();
-        toast.success(`已加载 ${this.models().length} 个模型`);
-      } catch (err) {
-        toast.error(err.message || '刷新失败');
-      } finally {
-        btn.disabled = false;
+      if (btn.dataset.m === 'refresh') {
+        btn.disabled = true;
+        try {
+          await actions.loadModels(this.profile || (state.profiles || [])[0]?.name || '');
+          this.renderHead();
+          this.renderTable();
+          toast.success(`已加载 ${this.models().length} 个模型`);
+        } catch (err) {
+          toast.error(err.message || '刷新失败');
+        } finally {
+          btn.disabled = false;
+        }
       }
     });
   },

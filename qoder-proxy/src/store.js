@@ -55,7 +55,6 @@ const initialState = {
   modelsSource: '',
   modelsError: '',
   profiles: [],
-  activeProfile: '',
   config: null,
   logs: [],
   
@@ -75,13 +74,13 @@ const actions = {
   // 关键：用 allSettled 而不是 all —— status 必须独立成立，
   // 否则 models/profiles 任一失败会让 status 也拿不到，
   // 导致刷新后状态概览整片空白（这是之前的真实 bug）。
+  // 不拉 /api/models：那是网关网络请求（最长 6s），模型页自己按需拉。
   async loadInitialData() {
     state.loading = true;
     state.error = null;
 
-    const [statusRes, modelsRes, profilesRes] = await Promise.allSettled([
+    const [statusRes, profilesRes] = await Promise.allSettled([
       api.getStatus(),
-      api.getModels(),
       api.getProfiles(),
     ]);
 
@@ -92,21 +91,16 @@ const actions = {
       state.error = statusRes.reason?.message || '状态加载失败';
     }
 
-    if (modelsRes.status === 'fulfilled') {
-      state.models = modelsRes.value.models || [];
-    }
-
     if (profilesRes.status === 'fulfilled') {
       // 注意：/api/profiles 返回的字段是 list（不是 profiles），之前读错导致列表永远为空
       state.profiles = profilesRes.value.list || [];
-      state.activeProfile = profilesRes.value.active || '';
     }
 
     // 只要状态拿到了就说明连得上，清掉旧错误
     if (statusRes.status === 'fulfilled') state.error = '';
 
     state.loading = false;
-    return { statusRes, modelsRes, profilesRes };
+    return { statusRes, profilesRes };
   },
   
   // 加载状态
@@ -147,7 +141,6 @@ const actions = {
     try {
       const data = await api.getProfiles();
       state.profiles = data.list || [];
-      state.activeProfile = data.active || '';
       return state.profiles;
     } catch (error) {
       state.error = error.message;
@@ -162,23 +155,6 @@ const actions = {
       const result = await api.saveProfile(profileData);
       await actions.loadProfiles();
       await actions.loadStatus();
-      return result;
-    } catch (error) {
-      state.error = error.message;
-      throw error;
-    } finally {
-      state.loading = false;
-    }
-  },
-  
-  // 切换上游
-  async applyProfile(name) {
-    try {
-      state.loading = true;
-      const result = await api.applyProfile(name);
-      await actions.loadProfiles();
-      await actions.loadStatus();
-      await actions.loadModels();
       return result;
     } catch (error) {
       state.error = error.message;
@@ -321,7 +297,7 @@ const actions = {
       throw error;
     }
   },
-  
+
   // 测试上游
   async testUpstream() {
     try {

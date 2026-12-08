@@ -1,8 +1,9 @@
 /**
- * Qoder BYOK 控制台 - 上游配置
+ * Qoder BYOK 控制台 - 模型配置
  *
  * 职责边界：
- *   - 只管「单个上游」的字段：名称、Base URL、API Key、模型及其参数
+ *   - 只管「单套配置」的字段：名称、Base URL、API Key、模型及其参数
+ *   - 全部配置统一同步进 Qoder（IDE / Desktop），在 Qoder 里直接选用模型
  *   - 全局配置（代理端口、模型记录 ID、工具补全、RepoWiki 托管）在「系统设置」
  */
 
@@ -48,8 +49,16 @@ export default {
 
     container.innerHTML = `
       <div class="page-header">
-        <h1 class="page-header__title">上游配置</h1>
-        <p class="page-header__desc">可以存多套配置，但同一时刻只有一套生效</p>
+        <div class="flex items-center justify-between gap-4 flex-wrap">
+          <div>
+            <h1 class="page-header__title">模型配置</h1>
+            <p class="page-header__desc">可以保存多套网关配置，同步到 Qoder 后在 Qoder 里直接选用</p>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn--sm" data-up="sync-ide" title="把这里的所有配置写入 Qoder IDE">${Icon.download}<span>同步到 IDE</span></button>
+            <button class="btn btn--sm" data-up="desktop-guide" title="Desktop 的模型是加密存储，需在它的设置里手动添加；点此查看参数">${Icon.info}<span>添加到 Desktop</span></button>
+          </div>
+        </div>
       </div>
 
       <div class="grid grid--sidebar">
@@ -58,10 +67,11 @@ export default {
       </div>
     `;
 
-    await this.ensureFormModels('');
+    // 先渲染列表和表单，模型列表后台拉（网关请求最长 6s），回来再刷新表单
     this.renderList();
     this.renderForm();
     this.setupSubscriptions();
+    this.ensureFormModels('').then(() => this.renderForm());
   },
 
   /** 按 profile 拉模型列表（'' = 当前生效上游）。同一来源不重复请求 */
@@ -95,43 +105,38 @@ export default {
     if (!el) return;
 
     const list = state.profiles || [];
-    const active = state.activeProfile || state.status?.config?.activeProfile || '';
 
     if (!list.length) {
       el.innerHTML = Card({
-        title: '上游列表',
+        title: '配置列表',
       icon: Icon.settings,
       iconVariant: 'info',
         children: EmptyState({
           icon: '<svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>',
-          title: '还没有上游配置',
+          title: '还没有配置',
           desc: '点右下角「新建」添加第一套',
         }),
-        footer: `<button class="btn btn--primary" data-up="new">新建上游</button>`,
+        footer: `<button class="btn btn--primary" data-up="new">新建配置</button>`,
       });
       return;
     }
 
     el.innerHTML = Card({
-      title: '上游列表',
+      title: '配置列表',
       icon: Icon.settings,
       iconVariant: 'info',
-      subtitle: `${list.length} 套配置 · 当前生效：${active || '无'}`,
+      subtitle: `${list.length} 套配置 · 同步到 Qoder 后直接选用`,
       children: `
         <div class="flex flex-col gap-2">
           ${list.map((p) => {
-            const isActive = p.active || p.name === active;
             const isEditing = this.editing?.name === p.name;
             return `
-            <div class="up-item ${isActive ? 'active' : ''} ${isEditing ? 'is-editing' : ''}" data-up-edit="${this.esc(p.name)}" title="点击编辑">
+            <div class="up-item ${isEditing ? 'is-editing' : ''}" data-up-edit="${this.esc(p.name)}" title="点击编辑">
               <div class="up-main">
                 <div class="up-name">${this.esc(p.name)}</div>
-                <div class="up-meta" title="${this.esc(p.baseUrl || '')}">${this.esc(p.model || '未选模型')}</div>
+                <div class="up-meta" title="${this.esc(p.baseUrl || '')}">${this.esc(p.model || '未填模型')}</div>
               </div>
               <div class="up-ops">
-                ${isActive
-                  ? `<span class="badge badge--success"><span class="badge__dot"></span>当前</span>`
-                  : `<button class="btn btn--sm" data-up-activate="${this.esc(p.name)}">设为当前</button>`}
                 <button class="btn btn--sm btn--ghost" data-up-delete="${this.esc(p.name)}" title="删除">删除</button>
               </div>
             </div>`;
@@ -141,7 +146,7 @@ export default {
       footer: `
         <div class="btn-group">
           <button class="btn btn--ghost" data-up="refresh">刷新列表</button>
-          <button class="btn btn--primary" data-up="new">新建上游</button>
+          <button class="btn btn--primary" data-up="new">新建配置</button>
         </div>
       `,
     });
@@ -181,8 +186,8 @@ export default {
       : '';
 
     el.innerHTML = Card({
-      title: isNew ? '新建上游' : `编辑「${this.esc(v.name)}」`,
-      subtitle: isNew ? '保存只记录配置，不会自动切换生效' : '保存只更新配置，不会切换生效；切换请在列表点「设为当前」',
+      title: isNew ? '新建配置' : `编辑「${this.esc(v.name)}」`,
+      subtitle: isNew ? '保存只记录配置；写进 Qoder 需点右上角「同步」' : '保存只更新配置；写进 Qoder 需点右上角「同步」',
       icon: Icon.settings,
       iconVariant: 'info',
       children: `
@@ -334,8 +339,13 @@ export default {
     });
 
     this.on(document, 'click', async (e) => {
-      const el = e.target.closest('[data-up], [data-up-edit], [data-up-activate], [data-up-delete]');
-      if (!el) return;
+      const el = e.target.closest('[data-up], [data-up-edit], [data-up-delete]');
+      if (!el) {
+        // 点弹层遮罩（非内容区）关闭
+        const ov = document.getElementById('up-desktop-guide');
+        if (ov && e.target === ov) this.hideDesktopGuide();
+        return;
+      }
       if (!document.getElementById('up-list')) return; // 不在本视图
 
       // 编辑
@@ -344,27 +354,9 @@ export default {
         const p = state.profiles.find((x) => x.name === name);
         if (!p) return;
         this.editing = p;
-        await this.ensureFormModels(name);
         this.renderForm();
         this.renderList();
-        return;
-      }
-
-      // 设为当前
-      if (el.dataset.upActivate !== undefined) {
-        e.stopPropagation();
-        const name = el.dataset.upActivate;
-        const orig = el.innerHTML;
-        el.disabled = true;
-        el.innerHTML = '切换中…';
-        try {
-          await actions.applyProfile(name);
-          toast.success(`已切换到「${name}」`);
-        } catch (err) {
-          toast.error(err.message || '切换失败');
-          el.disabled = false;
-          el.innerHTML = orig;
-        }
+        this.ensureFormModels(name).then(() => this.renderForm());
         return;
       }
 
@@ -373,10 +365,10 @@ export default {
         e.stopPropagation();
         const name = el.dataset.upDelete;
         if ((state.profiles || []).length <= 1) {
-          toast.warning('至少要保留一套上游配置');
+          toast.warning('至少要保留一套配置');
           return;
         }
-        if (!confirm(`删除上游「${name}」？\n\n若它正在生效，删除后当前设置不变但仍建议检查。`)) return;
+        if (!confirm(`删除配置「${name}」？删除后需重新同步才会从 Qoder 里消失。`)) return;
         const orig = el.innerHTML;
         el.disabled = true;
         el.innerHTML = '删除中…';
@@ -395,9 +387,41 @@ export default {
         return;
       }
 
-      // 底部/空态按钮
+      // 底部/空态/页头按钮
       const act = el.dataset.up;
       if (!act) return;
+
+      if (act === 'sync-ide') {
+        const orig = el.innerHTML;
+        el.disabled = true;
+        el.innerHTML = '同步中…';
+        try {
+          const r = await actions.syncRecord();
+          const s = r && r.sync;
+          if (s && s.code !== 0) {
+            toast.error(`同步失败：${(s.out || '').split('\n').pop() || '未知错误'}`);
+          } else if (r && r.ideRunning) {
+            toast.warning('已写入，但 IDE 正在运行：IDE 退出时可能覆盖写入，建议退出 IDE 后再同步一次');
+          } else {
+            toast.success('模型记录已同步到 IDE');
+          }
+        } catch (err) {
+          toast.error(err.message || '同步失败');
+        } finally {
+          el.disabled = false;
+          el.innerHTML = orig;
+        }
+        return;
+      }
+
+      if (act === 'desktop-guide') {
+        this.showDesktopGuide();
+        return;
+      }
+      if (act === 'desktop-close') {
+        this.hideDesktopGuide();
+        return;
+      }
 
       if (act === 'new') {
         this.editing = null;
@@ -523,7 +547,7 @@ export default {
       await actions.loadProfiles();
       this.renderForm();
       this.renderList();
-      toast.success(asNew ? `已另存为「${name}」` : `已保存「${name}」（未切换生效）`);
+      toast.success(asNew ? `已另存为「${name}」` : `已保存「${name}」`);
     } catch (err) {
       toast.error(err.message || '保存失败');
     } finally {
@@ -532,10 +556,84 @@ export default {
     }
   },
 
+  /* ---------- Desktop 手动添加指引 ----------
+   * Desktop 的 BYOK 存在加密库（com.qodercn.app.stable/main.sqlite），
+   * 凭证绑定账号且云同步，外部工具无法可靠写入，只能引导在它设置里手动添加。
+   * Desktop 无法配自定义 Header，而 OpenCode Go 要求 x-opencode-session，
+   * 所以 Base URL 一律指本地 8787 代理（它负责注入会话头和真实 Key）。 */
+  showDesktopGuide() {
+    this.hideDesktopGuide();
+    this.renderDesktopGuide(null);
+    // 视觉能力要查网关（/api/models），回来后弹层还开着才刷新
+    const caps = {};
+    Promise.all((state.profiles || []).map(async (p) => {
+      try {
+        const d = await api.getModels(p.name);
+        caps[p.name] = Object.fromEntries((d.models || []).map((m) => [m.id, !!m.vision]));
+      } catch {
+        caps[p.name] = null;
+      }
+    })).then(() => {
+      if (document.getElementById('up-desktop-guide')) this.renderDesktopGuide(caps);
+    });
+  },
+
+  /** caps：{配置名: {模型ID: 是否视觉} | null（检测失败）}；传 null 表示检测中 */
+  renderDesktopGuide(caps) {
+    this.hideDesktopGuide();
+    const rows = (state.profiles || []).map((p) => {
+      const c = caps ? caps[p.name] : undefined;
+      const vision = c === undefined ? '检测中…'
+        : c === null ? '（检测失败，按网关能力勾选）'
+        : (c && c[p.model]) ? '<span style="color:var(--color-success)">支持</span>' : '不支持';
+      return `
+      <div style="border:1px solid var(--border);border-radius:var(--radius-md);padding:12px 14px">
+        <div style="font-weight:var(--weight-semibold);margin-bottom:6px">${this.esc(p.name)}</div>
+        <div class="text-sm" style="line-height:1.9">
+          Model ID：<span class="text-mono">${this.esc(p.model || '（未填写）')}</span>
+          <br>支持视觉：${vision}
+          ${p.contextLength ? `<br>上下文长度：<span class="text-mono">${this.esc(p.contextLength)}</span>` : ''}
+          ${p.maxTokens ? `<br>输出上限：<span class="text-mono">${this.esc(p.maxTokens)}</span>` : ''}
+          ${p.reasoningEffort ? `<br>思考档位：<span class="text-mono">${this.esc(p.reasoningEffort)}</span>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+
+    const ov = document.createElement('div');
+    ov.id = 'up-desktop-guide';
+    ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:var(--z-modal,300);display:flex;align-items:center;justify-content:center;padding:24px';
+    ov.innerHTML = `
+      <div style="background:var(--surface,#fff);border-radius:var(--radius-lg);box-shadow:0 20px 60px rgba(0,0,0,.3);max-width:640px;width:100%;max-height:80vh;display:flex;flex-direction:column;padding:20px 22px;gap:12px">
+        <div>
+          <div style="font-size:16px;font-weight:var(--weight-bold)">在 Qoder Desktop 里添加这些模型</div>
+          <div class="text-sm text-muted" style="margin-top:4px;line-height:1.7">
+            Desktop 的模型是加密存储，控制台无法代写，需在「设置 → 模型 → 添加模型 → 自定义 → OpenAI Compatible」里手动添加，每套配置填一条。
+          </div>
+        </div>
+        <div style="border:1px solid var(--border);border-radius:var(--radius-md);padding:12px 14px">
+          <div class="text-sm" style="line-height:1.9">
+            Base URL（所有配置相同）：<span class="text-mono">http://127.0.0.1:8787/v1</span><br>
+            API Key：<span class="text-mono">local</span> <span class="text-muted">（随便填，8787 代理会自动换成真实 Key 并注入会话头）</span>
+          </div>
+        </div>
+        <div style="overflow:auto;display:flex;flex-direction:column;gap:10px">${rows || '<p class="text-muted text-sm">还没有任何配置</p>'}</div>
+        <div class="btn-group" style="justify-content:flex-end">
+          <button class="btn" data-up="desktop-close">关闭</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(ov);
+  },
+
+  hideDesktopGuide() {
+    document.getElementById('up-desktop-guide')?.remove();
+  },
+
   destroy() {
     unbindAll(this);
     this.unsubscribeFunctions.forEach((fn) => fn());
     this.unsubscribeFunctions = [];
     this.editing = null;
+    this.hideDesktopGuide();
   },
 };

@@ -136,7 +136,7 @@ export default {
           <input type="file" id="mt-import-file" accept="application/json" style="display:none">
         </div>
         <div class="text-xs text-muted mt-3">
-          导出包含上游配置、代理端口、补丁开关等。API Key 也会一并导出，注意保管。
+          导出包含模型配置、代理端口、补丁开关等。API Key 也会一并导出，注意保管。
         </div>
       `,
     });

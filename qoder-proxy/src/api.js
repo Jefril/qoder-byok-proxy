@@ -83,18 +83,15 @@ async function request(path, options = {}) {
 export const getStatus = () => request('/api/status');
 
 // ==================== 模型 ====================
-/** 拉模型列表。传 profile = 该上游配置的网关；不传 = 当前生效上游 */
+/** 拉模型列表。传 profile = 指定配置的网关；不传 = 当前生效上游 */
 export const getModels = (profile) =>
   request('/api/models' + (profile ? `?profile=${encodeURIComponent(profile)}` : ''));
 
-// ==================== 上游配置 ====================
+// ==================== 模型配置 ====================
 export const getProfiles = () => request('/api/profiles');
 
 export const saveProfile = (data) =>
   request('/api/profiles/save', { method: 'POST', body: data });
-
-export const applyProfile = (name) =>
-  request('/api/profiles/apply', { method: 'POST', body: { name } });
 
 export const deleteProfile = (name) =>
   request('/api/profiles/delete', { method: 'POST', body: { name } });

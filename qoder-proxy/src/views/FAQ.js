@@ -7,16 +7,18 @@ import { Card, Icon, KVList, Badge, SectionTitle } from '../components.js';
 import { bindAll, unbindAll } from '../view-bind.js';
 
 const getSteps = () => [
-  { t: '配置上游', d: '在「上游配置」填 Base URL、API Key，从下拉里选模型' },
+  { t: '配置模型', d: '在「模型配置」填 Base URL、API Key，从下拉里选模型' },
   { t: '应用补丁', d: `在「补丁管理」点「应用补丁」${state.isMac ? '（无需提权）' : '，需要管理员权限'}，Qoder 会被关闭` },
   { t: 'IDE 走代理', d: '在「状态概览」点「IDE 走代理」，把 IDE 指向本地代理' },
-  { t: '重启 Qoder', d: '重启后即可在 IDE 里看到并使用第三方模型' },
+  { t: '同步到 IDE', d: '在「模型配置」点「同步到 IDE」，把所有配置写进 IDE 的模型记录' },
+  { t: 'Desktop 手动添加', d: 'Desktop 的模型是加密存储，点「添加到 Desktop」查看参数，在它的「设置 → 模型」里添加一次' },
+  { t: '重启 Qoder', d: '重启后即可在 Qoder 里看到并直接选用第三方模型' },
 ];
 
 const getQA = () => [
   {
     q: '如何切换模型？',
-    a: '去「上游配置」，点当前生效的那套配置，在「模型」下拉里选一个，保存即生效。模型清单、上下文长度、思考等级都由「模型能力」页对比查看。',
+    a: '不用在控制台里切换：所有配置都同步进 Qoder 后，直接在 Qoder 的模型选择器里选就行。每套配置用哪个模型在「模型配置」里编辑，模型清单、上下文长度、思考等级由「模型能力」页对比查看。',
   },
   {
     q: '补丁应用失败怎么办？',
@@ -88,7 +90,7 @@ const getQA = () => [
   },
   {
     q: '能同时挂多个上游吗？怎么切？',
-    a: '「上游配置」可以存多套（profiles），但同一时刻只有一套生效——Qoder 的模型记录里只有一条，切上游会覆盖它。点某行的「设为当前」即切换，并会自动同步模型记录与场景绑定。删除正在生效的那套：当前设置保持不变、activeProfile 置空，不会把配置弄坏。',
+    a: '「模型配置」可以存多套（profiles）。点「同步到 IDE」会把它们全部写进 IDE 的模型记录，在 IDE 里直接选用；Desktop 的模型是加密存储（绑定账号 + 云同步），控制台代写不了，点「添加到 Desktop」可查看参数并直达它的「设置 → 模型」，手动添加一次即可。删除某套配置后重新同步即可从 IDE 里移除，不会把配置弄坏。',
   },
   {
     q: '网页能被别的网站偷偷调用控制台接口吗？',
@@ -213,7 +215,7 @@ export default {
           { label: '代理端口', value: st?.proxy?.running ? `<span class="chip">${st.proxy.port}</span>` : Badge({ text: '未运行', variant: 'danger' }) },
           { label: 'IDE 代理', value: st?.ide?.httpProxy ? `<span class="chip">${st.ide.httpProxy}</span>` : '未设置（直连）' },
           { label: '补丁', value: Badge({ text: `${patched}/4 已写入`, variant: patched === 4 ? 'success' : 'warning' }) },
-          { label: '上游配置', value: `${(state.profiles || []).length} 套` },
+          { label: '模型配置', value: `${(state.profiles || []).length} 套` },
         ],
       }),
     });
