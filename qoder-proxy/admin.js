@@ -411,32 +411,64 @@ function patchStatus() {
   };
 }
 
+// fetch 默认走 env 代理（Clash）；代理挂了用它直连重试。
+// agent:false 必须——NODE_USE_ENV_PROXY=1 会连 http.request 也挂上 env 代理
+function directGetJson(url, headers, timeoutMs) {
+  const u = new URL(url);
+  const mod = u.protocol === 'http:' ? http : require('https');
+  return new Promise((resolve, reject) => {
+    const req = mod.request(
+      { host: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: 'GET', headers, timeout: timeoutMs, agent: false },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => {
+          try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('direct fetch timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function mapModels(j) {
+  return (j.data || []).map((m) => {
+    const caps = m.capabilities || {};
+    const limit = m.limit || {};
+    return {
+      id: m.id,
+      name: m.display_name || m.id,
+      context: m.max_input_tokens || m.context_length || limit.context || 0,
+      output: m.max_output_tokens || limit.output || 0,
+      vision: (m.modalities?.input || []).some((s) => s === 'image' || String(s).startsWith('image/')),
+      reasoning: !!m.reasoning || !!(caps.reasoning && caps.reasoning.supported),
+      levels: m.reasoning_levels || (caps.reasoning && caps.reasoning.effort) || [],
+      tools: !!m.tool_call || !!(caps.tools && caps.tools.supported),
+    };
+  });
+}
+
 async function gatewayModels(cfg) {
   const up = cfg.upstream || {};
   if (!up.baseUrl) return { ok: false, error: 'baseUrl 未配置', models: [] };
   const url = up.baseUrl.replace(/\/+$/, '') + '/models';
+  const headers = { authorization: `Bearer ${up.apiKey || ''}` };
   try {
-    const res = await fetch(url, { headers: { authorization: `Bearer ${up.apiKey || ''}` }, signal: AbortSignal.timeout(6000) });
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(6000) });
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}`, models: [] };
     const j = await res.json();
     // 兼容 bigmodel 顶层字段与 opencode 的 limit/capabilities 结构
-    const models = (j.data || []).map((m) => {
-      const caps = m.capabilities || {};
-      const limit = m.limit || {};
-      return {
-        id: m.id,
-        name: m.display_name || m.id,
-        context: m.max_input_tokens || m.context_length || limit.context || 0,
-        output: m.max_output_tokens || limit.output || 0,
-        vision: (m.modalities?.input || []).some((s) => s === 'image' || String(s).startsWith('image/')),
-        reasoning: !!m.reasoning || !!(caps.reasoning && caps.reasoning.supported),
-        levels: m.reasoning_levels || (caps.reasoning && caps.reasoning.effort) || [],
-        tools: !!m.tool_call || !!(caps.tools && caps.tools.supported),
-      };
-    });
-    return { ok: true, models };
+    return { ok: true, models: mapModels(j) };
   } catch (e) {
-    return { ok: false, error: e.message, models: [] };
+    // 网络层失败（含 Clash 链路坏）→ 直连重试一次
+    try {
+      const j = await directGetJson(url, headers, 6000);
+      return { ok: true, models: mapModels(j) };
+    } catch (e2) {
+      return { ok: false, error: `${e.message} / direct: ${e2.message}`, models: [] };
+    }
   }
 }
 

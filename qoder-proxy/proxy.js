@@ -51,48 +51,163 @@ const UPSTREAM_PROXY_FIXED = (() => {
   return { host: h || '127.0.0.1', port: Number(p || 80) };
 })();
 const UPSTREAM_PROXY_FORCED_DIRECT = UPSTREAM_PROXY_RAW === 'direct';
-// 动态出站代理：fixed 恒定；auto 模式下由探测刷新（探测回调异步执行，此时 log/LOG 均已就绪）
+// —— 出站通道探测（对齐 8787 的 TLS 可达性口径）——
+// auto 模式候选：env HTTP(S)_PROXY > 本地 Clash 端口扫描。只扫端口会漏判
+// "Clash 进程活着但上游节点坏"，所以每 30s 真实对上游做 TLS 握手验证：
+// 代理不通而直连通 → 降级直连；代理恢复（env 显式代理立即切，本地扫描需连续 2 次）切回。
+const UPSTREAM_PROBE_HOST = 'opencode.ai';
+function parseProxyUrl(raw) {
+  if (!raw) return null;
+  try {
+    const u = new URL(String(raw).trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return { host: u.hostname, port: Number(u.port || (u.protocol === 'https:' ? 443 : 80)) };
+  } catch { return null; }
+}
+function hostInNoProxy(host) {
+  const raw = process.env.NO_PROXY || process.env.no_proxy || '';
+  if (!raw) return false;
+  for (const part of raw.split(',')) {
+    const e = part.trim().toLowerCase();
+    if (!e) continue;
+    if (e === '*') return true;
+    if (e.includes('/') || e.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(e)) continue;
+    const d = e.replace(/^\./, '');
+    if (host === d || host.endsWith('.' + d)) return true;
+  }
+  return false;
+}
+const ENV_PROXY = hostInNoProxy(UPSTREAM_PROBE_HOST) ? null : parseProxyUrl(
+  process.env.HTTPS_PROXY || process.env.https_proxy ||
+  process.env.HTTP_PROXY || process.env.http_proxy
+);
+const PROXY_SOURCE = ENV_PROXY ? 'env' : 'local';
+
+// 动态出站代理：fixed 恒定；auto 模式下由 TLS 探测刷新
 let UPSTREAM_PROXY = UPSTREAM_PROXY_FIXED;
 let proxyCooldownUntil = 0;
 const CLASH_PROBE_PORTS = [7897, 7890, 7891, 1080];
-function probeLocalProxy(cb) {
-  let i = 0;
-  const next = () => {
-    if (i >= CLASH_PROBE_PORTS.length) return cb(null);
-    const port = CLASH_PROBE_PORTS[i++];
-    const s = net.connect({ host: '127.0.0.1', port });
+let probingOutbound = false;
+let proxyOkStreak = 0;
+let firstOutboundProbe = true;
+
+function probeLocalPort() {
+  return new Promise((resolve) => {
+    let i = 0;
+    const next = () => {
+      if (i >= CLASH_PROBE_PORTS.length) return resolve(null);
+      const port = CLASH_PROBE_PORTS[i++];
+      const s = net.connect({ host: '127.0.0.1', port });
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        s.destroy();
+        if (ok) resolve({ host: '127.0.0.1', port }); else next();
+      };
+      s.once('connect', () => finish(true));
+      s.once('error', () => finish(false));
+      const t = setTimeout(() => finish(false), 600);
+      if (t.unref) t.unref();
+    };
+    next();
+  });
+}
+// 到上游 443 的 TLS 握手（不发 HTTP），能建立即链路真的通。
+// throughProxy 为空则直连；Clash 节点坏时 CONNECT/握手会失败或超时。
+function tlsReachable(throughProxy, timeoutMs = 6000) {
+  return new Promise((resolve) => {
     let settled = false;
-    const finish = (ok) => {
+    let sock = null;
+    let connectReq = null;
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    if (timer.unref) timer.unref();
+    function finish(ok) {
       if (settled) return;
       settled = true;
-      s.destroy();
-      if (ok) cb({ host: '127.0.0.1', port }); else next();
-    };
-    s.once('connect', () => finish(true));
-    s.once('error', () => finish(false));
-    const t = setTimeout(() => finish(false), 600);
-    if (t.unref) t.unref();
-  };
-  next();
-}
-function refreshOutboundProxy() {
-  if (UPSTREAM_PROXY_FIXED || UPSTREAM_PROXY_FORCED_DIRECT) return;
-  if (Date.now() < proxyCooldownUntil) return;
-  probeLocalProxy((found) => {
-    const prev = UPSTREAM_PROXY ? `${UPSTREAM_PROXY.host}:${UPSTREAM_PROXY.port}` : 'direct';
-    const now = found ? `${found.host}:${found.port}` : 'direct';
-    UPSTREAM_PROXY = found;
-    if (prev !== now) log({ kind: 'outbound-proxy', from: prev, to: now });
+      clearTimeout(timer);
+      try { if (sock) sock.destroy(); } catch { /* ignore */ }
+      try { if (connectReq) connectReq.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    }
+    if (!throughProxy) {
+      sock = tls.connect({ host: UPSTREAM_PROBE_HOST, port: 443, servername: UPSTREAM_PROBE_HOST, rejectUnauthorized: false }, () => finish(true));
+      sock.once('error', () => finish(false));
+      return;
+    }
+    const target = `${UPSTREAM_PROBE_HOST}:443`;
+    connectReq = http.request({
+      host: throughProxy.host, port: throughProxy.port, method: 'CONNECT', path: target,
+      headers: { Host: target },
+    });
+    connectReq.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) { socket.destroy(); finish(false); return; }
+      sock = tls.connect({ socket, servername: UPSTREAM_PROBE_HOST, rejectUnauthorized: false }, () => finish(true));
+      sock.once('error', () => finish(false));
+    });
+    connectReq.on('error', () => finish(false));
+    connectReq.end();
   });
+}
+async function refreshOutboundProxy() {
+  if (UPSTREAM_PROXY_FIXED || UPSTREAM_PROXY_FORCED_DIRECT) return;
+  if (probingOutbound || Date.now() < proxyCooldownUntil) return;
+  probingOutbound = true;
+  try {
+    const found = ENV_PROXY || await probeLocalPort();
+    const [proxyOk, directOk] = await Promise.all([
+      found ? tlsReachable(found) : Promise.resolve(false),
+      tlsReachable(null),
+    ]);
+    if (proxyOk) proxyOkStreak++; else proxyOkStreak = 0;
+
+    const prev = UPSTREAM_PROXY ? `${UPSTREAM_PROXY.host}:${UPSTREAM_PROXY.port}` : 'direct';
+    let next = UPSTREAM_PROXY;
+    if (UPSTREAM_PROXY) {
+      // 走代理：候选可达就跟地址变化；出口不可达而直连通 → 降级
+      if (found && proxyOk) {
+        if (found.host !== UPSTREAM_PROXY.host || found.port !== UPSTREAM_PROXY.port) next = found;
+      } else if (directOk) {
+        next = null;
+      }
+    } else if (found && proxyOk && (firstOutboundProbe || PROXY_SOURCE === 'env' || proxyOkStreak >= 2)) {
+      // 走直连：env 显式代理可直接切；本地扫描的代理连续 2 次可达才切回，防抖动
+      next = found;
+    }
+    UPSTREAM_PROXY = next;
+    const now = next ? `${next.host}:${next.port}` : 'direct';
+    firstOutboundProbe = false;
+    log({ kind: 'outbound-probe', source: PROXY_SOURCE, candidate: found ? `${found.host}:${found.port}` : null, proxyOk, directOk, chosen: now });
+    if (prev !== now) {
+      log({ kind: 'outbound-proxy', from: prev, to: now });
+      clearIdleSockets();
+    } else if (!proxyOk && !directOk) {
+      log({ kind: 'outbound-probe-both-down', chosen: now });
+    }
+  } catch (e) {
+    log({ kind: 'outbound-probe-error', message: String((e && e.message) || e) });
+  } finally {
+    probingOutbound = false;
+  }
 }
 refreshOutboundProxy();
 setInterval(refreshOutboundProxy, 30000).unref();
+// 清 agent 的空闲 keep-alive 连接：切换通道后旧连接属于旧通道，留着会继续失败
+function clearIdleSockets() {
+  const free = agent.freeSockets || {};
+  for (const name of Object.keys(free)) {
+    for (const s of free[name]) { try { s.destroy(); } catch { /* ignore */ } }
+    delete free[name];
+  }
+}
 // 代理失联时调用：立即降级直连 + 60s 冷却，避免探测在抖动期间来回切换
 function dropOutboundProxy(reason) {
   if (!UPSTREAM_PROXY) return;
   log({ kind: 'outbound-proxy-down', host: UPSTREAM_PROXY.host, port: UPSTREAM_PROXY.port, reason });
   proxyCooldownUntil = Date.now() + 60000;
   UPSTREAM_PROXY = null;
+  proxyOkStreak = 0;
+  clearIdleSockets();
 }
 const MITM_HOSTS = new Set(
   (process.env.MITM_HOSTS || 'api3.qoder.sh,center.qoder.sh,openapi.qoder.sh,api2.qoder.sh,api1.qoder.sh,gateway.qoder.com.cn,openapi.qoder.com.cn')
@@ -255,6 +370,22 @@ function loadExtraTools() {
     }
     return EXTRA_TOOLS;
   } catch { return []; }
+}
+// —— Read 工具描述防错绑（与 opencode-go-proxy.mjs 的 patchReadToolDesc 保持同构，改一处两边同步）——
+// Qoder 的 Read 工具描述里 "For large PDFs ... you MUST provide the pages parameter"
+// 一句会把模型"指定读取位置"时的字段选择错绑成 pages（12-07 IDE 链路、12-10
+// Desktop 链路各发生过一次失败循环：上下文固定时模型反复以相同方式错绑）。
+// 在描述末尾追加固定提示消除激活源；确定性文本保证提示词缓存前缀稳定。
+// 本机制取代旧的 read-pages-stripped 错后摘除特例（那套已在流校验处删除）。
+const READ_DESC_PATCH =
+  'IMPORTANT: pages is ONLY valid for .pdf files. To read a specific line range of a text file, pass offset (starting line number) and limit — never pages.';
+function patchReadToolDesc(tools) {
+  if (!Array.isArray(tools)) return false;
+  const t = tools.find((x) => x && x.function && x.function.name === 'Read');
+  if (!t || typeof t.function.description !== 'string') return false;
+  if (t.function.description.includes('pages is ONLY valid')) return false; // 幂等
+  t.function.description += '\n\n' + READ_DESC_PATCH;
+  return true;
 }
 const ALPHA = '_doRTgHZBKcGVjlvpC,@aFSx#DPuNJme&i*MzLOEn)sUrthbf%Y^w.(kIQyXqWA!';
 const ALPHA_MAP = {};
@@ -770,7 +901,12 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
       if (t && t.function && !have.has(t.function.name)) forwarded.push(t);
     }
   }
-  if (forwarded.length) payloadObj.tools = forwarded;
+  if (forwarded.length) {
+    if (!cfg.opencode || cfg.opencode.patchReadDesc !== false) {
+      if (patchReadToolDesc(forwarded)) log({ kind: 'read-desc-patched', tools: forwarded.length });
+    }
+    payloadObj.tools = forwarded;
+  }
   const toolChoice = extractJsonValue(decodedText || '', 'tool_choice');
   if (toolChoice) payloadObj.tool_choice = toolChoice;
 
@@ -952,14 +1088,6 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         let parsed = null;
         try { parsed = JSON.parse(slot.args); } catch {}
         if (parsed && slot.args.trim()) {
-          // Read 带 pages 却非 PDF：客户端报参数错误且模型会原样重发形成失败循环，
-          // 摘掉 pages 保住调用本身（合法 JSON 但字段错位，残缺校验拦不住）
-          if (parsed.pages != null
-            && !(typeof parsed.file_path === 'string' && /\.pdf$/i.test(parsed.file_path.trim()))) {
-            delete parsed.pages;
-            slot.args = JSON.stringify(parsed);
-            log({ kind: 'read-pages-stripped', file_path: parsed.file_path });
-          }
           validCalls.push({ key, slot });
         } else brokenArgs += 1;
       }
@@ -1007,9 +1135,10 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
       log({ kind: 'custom-serve-error', attempt, message: String((e && e.message) || ''), code: String((e && e.code) || (e && e.name) || ''), nested: nested || undefined });
       // 客户端自己已经断开（IDE 里点了停止 / 重发）→ 不必重试也不必回写
       if (res.destroyed || res.writableEnded) return;
-      // 走着本地代理时连不上代理（Clash 被关/失联）→ 立即降级直连，
-      // 下一次重试的 createConnection 读到的就是 null（直连），不用等探测周期。
-      if (UPSTREAM_PROXY && /ECONNREFUSED/.test(String(e && e.code))) dropOutboundProxy(String(e && e.code));
+      // 走代理时连接被掐 → 立即降级直连，下一次重试读到的就是直连。
+      // ECONNREFUSED=代理进程没了；TLS 握手前断开=代理活着但上游节点坏。
+      const errSig = `${e && e.code || ''} ${e && e.message || ''}`;
+      if (UPSTREAM_PROXY && /ECONNREFUSED|before secure TLS connection/i.test(errSig)) dropOutboundProxy(errSig.trim());
       // 空闲超时单独处理：只重试一次；用尽后不伪造 assistant 文本，直接断开这条流，
       // 让 IDE 走它自己的错误/重试流程（与真实上游断流观感一致）。
       if (/idle timeout/i.test(detail)) {
