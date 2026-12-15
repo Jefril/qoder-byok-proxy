@@ -143,6 +143,23 @@ function deriveSession(cfg, body, headerSession) {
   return { id: FALLBACK_SESSION, src: "fixed" };
 }
 
+// —— Read 工具描述防错绑（与 proxy.js 的 patchReadToolDesc 保持同构，改一处两边同步）——
+// Qoder 的 Read 工具描述里 "For large PDFs ... you MUST provide the pages parameter"
+// 一句会把模型"指定读取位置"时的字段选择错绑成 pages（12-07 IDE 链路、12-10
+// Desktop 链路各发生过一次失败循环：上下文固定时模型反复以相同方式错绑）。
+// 在描述末尾追加固定提示消除激活源。追加文本必须确定性：OpenCode 提示词缓存
+// 按前缀匹配，固定文本只让首条请求 miss，之后照常命中（勿加时间戳等变量）。
+const READ_DESC_PATCH =
+  "IMPORTANT: pages is ONLY valid for .pdf files. To read a specific line range of a text file, pass offset (starting line number) and limit — never pages.";
+function patchReadToolDesc(tools) {
+  if (!Array.isArray(tools)) return false;
+  const t = tools.find((x) => x && x.function && x.function.name === "Read");
+  if (!t || typeof t.function.description !== "string") return false;
+  if (t.function.description.includes("pages is ONLY valid")) return false; // 幂等
+  t.function.description += "\n\n" + READ_DESC_PATCH;
+  return true;
+}
+
 // 不转发的 hop-by-hop 及由传输层重新生成的头
 const HOP_HEADERS = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -586,7 +603,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    const body = await readBody(req);
+    let body = await readBody(req);
+
+    // Read 工具描述防错绑（config.opencode.patchReadDesc=false 可关）：
+    // 只改 tools 数组，messages 原样，会话指纹不变；缓存前缀首轮 miss 后稳定。
+    if ((cfg.opencode || {}).patchReadDesc !== false) {
+      try {
+        const j = JSON.parse(body.toString("utf8"));
+        if (Array.isArray(j.tools) && patchReadToolDesc(j.tools)) {
+          body = Buffer.from(JSON.stringify(j));
+          console.log(`${new Date().toISOString()} read-desc-patched: Read 工具描述已追加防错绑提示`);
+        }
+      } catch { /* 非 JSON body 直通 */ }
+    }
 
     // 会话 ID：显式配置 > 客户端头 > 按对话派生（config.opencode.sessionStrategy="fixed" 可关）
     const headerSession =
