@@ -270,7 +270,22 @@ const ENV_PROXY = hostInNoProxy(UPSTREAM_HOST) ? null : parseProxyUrl(
 );
 const PROXY_SOURCE = ENV_PROXY ? "env" : "local";
 
-let outboundProxy = null;
+// 语义同 8788：direct=强制直连，host:port=固定，空=探测
+const RAW_UPSTREAM_PROXY = (() => {
+  let raw = process.env.UPSTREAM_PROXY;
+  if (!raw) { try { raw = loadConfig().upstreamProxy; } catch { /* ignore */ } }
+  return String(raw == null ? "" : raw).trim();
+})();
+const UPSTREAM_FORCED_DIRECT = RAW_UPSTREAM_PROXY === "direct";
+const UPSTREAM_FIXED_PROXY = (() => {
+  const raw = RAW_UPSTREAM_PROXY;
+  if (!raw || raw === "auto" || raw === "direct") return null;
+  const p = parseProxyUrl(/^https?:/.test(raw) ? raw : `http://${raw}`);
+  if (!p) console.warn(`upstreamProxy="${raw}" 无法解析，忽略，按 auto 处理`);
+  return p;
+})();
+
+let outboundProxy = UPSTREAM_FIXED_PROXY;
 let proxyCooldownUntil = 0;
 let probing = false;
 let proxyOkStreak = 0;
@@ -340,6 +355,7 @@ function tlsReachable(throughProxy, timeoutMs = 6000) {
 }
 
 async function refreshOutboundProxy() {
+  if (UPSTREAM_FORCED_DIRECT || UPSTREAM_FIXED_PROXY) return;
   if (probing || Date.now() < proxyCooldownUntil) return;
   probing = true;
   try {
@@ -674,9 +690,13 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`OpenCode Go 代理已启动: http://${HOST}:${PORT}`);
   console.log(`会话兜底 ID: ${FALLBACK_SESSION}`);
-  console.log(ENV_PROXY
-    ? `出站代理(环境变量): ${ENV_PROXY.host}:${ENV_PROXY.port}`
-    : "出站代理: 未配置 HTTP(S)_PROXY，自动探测本机 Clash 端口");
+  console.log(UPSTREAM_FORCED_DIRECT
+    ? "出站代理: 强制直连（upstreamProxy=direct）"
+    : UPSTREAM_FIXED_PROXY
+      ? `出站代理: 固定 ${UPSTREAM_FIXED_PROXY.host}:${UPSTREAM_FIXED_PROXY.port}`
+      : ENV_PROXY
+        ? `出站代理(环境变量): ${ENV_PROXY.host}:${ENV_PROXY.port}`
+        : "出站代理: 未配置 HTTP(S)_PROXY，自动探测本机 Clash 端口");
   console.log("Qoder Base URL 请填: http://127.0.0.1:" + PORT + "/v1");
 });
 
