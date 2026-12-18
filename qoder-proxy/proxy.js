@@ -972,6 +972,7 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         : {}),
     },
   };
+  let wroteBody = false; // 已向客户端写过正文字节，重试会重复输出
   // 响应处理提成独立函数，重试时新请求直接复用
   const onUpstreamRes = (upRes, attempt) => {
     const status = upRes.statusCode || 0;
@@ -983,12 +984,12 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         // opencode.ai 的 inference 网关偶发 429 "service is overloaded"：请求根本没送到模型，
         // 属于瞬时过载而非用户配额耗尽。此时客户端一个字节都还没收到，短暂退避后重发，
         // IDE 端无感，避免把一次抖动直接弹成"上游限流，稍后重试"。
-        if (status === 429 && attempt < MAX_UPSTREAM_ATTEMPTS && !res.headersSent) {
+        if (status === 429 && attempt < MAX_UPSTREAM_ATTEMPTS && (!res.headersSent || !wroteBody)) {
           log({ kind: 'custom-serve-retry', attempt, code: 'rate_limited', status });
           setTimeout(() => sendUpstream(attempt + 1), 800 * attempt);
           return;
         }
-        res.writeHead(200, {
+        if (!res.headersSent) res.writeHead(200, {
           'content-type': 'text/event-stream;charset=UTF-8',
           'cache-control': 'no-cache',
           connection: 'keep-alive',
@@ -1001,7 +1002,7 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
       });
       return;
     }
-    res.writeHead(200, {
+    if (!res.headersSent) res.writeHead(200, {
       'content-type': 'text/event-stream;charset=UTF-8',
       'cache-control': 'no-cache',
       connection: 'keep-alive',
@@ -1059,6 +1060,7 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
           const clean = { ...obj, choices: [{ ...obj.choices[0], delta: { ...d0 } }] };
           delete clean.choices[0].delta.tool_calls;
           if (clean.choices[0].finish_reason) clean.choices[0].finish_reason = null; // finish 校验后统一补
+          wroteBody = true;
           for (const piece of splitLargeChunk(clean)) res.write(envelope(piece));
         }
       }
@@ -1152,9 +1154,12 @@ function serveCustomModel(req, res, decodedText, cfg, rawBody) {
         res.destroy();
         return;
       }
-      // 尚未收到响应头 + 瞬时网络错误 → 短间隔重发，IDE 端无感
-      if (attempt < MAX_UPSTREAM_ATTEMPTS && !res.headersSent && isTransientUpstreamError(e)) {
-        log({ kind: 'custom-serve-retry', attempt, code: detail });
+      // 尚未收到响应头 + 瞬时网络错误 → 短间隔重发，IDE 端无感。
+      // 已回 200 头但还没写过正文时，只对立即断流重试；超时说明上游慢/死，重试只会多等一轮。
+      const immediateDrop = /ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|before secure TLS/i.test(errSig);
+      const canRetry = res.headersSent ? (!wroteBody && immediateDrop) : isTransientUpstreamError(e);
+      if (attempt < MAX_UPSTREAM_ATTEMPTS && canRetry) {
+        log({ kind: 'custom-serve-retry', attempt, code: detail, afterHeaders: res.headersSent || undefined });
         setTimeout(() => sendUpstream(attempt + 1), 300 * attempt);
         return;
       }
