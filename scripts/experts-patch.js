@@ -69,8 +69,10 @@ const ALL_PATCHES = [
   {
     id: 'P5b',
     desc: 'experts 模式显示 custom 标签页',
-    find: /(\w+)=!c&&\(!(\w+)\|\|(\w+)\)/g,
-    repl: (_m, v, a, b) => `${v}=!${a}||${b}`,
+    // 1.43.0 里 experts 标志变量名从 c 变成 l，改变量无关并锚定相邻 tab 计数
+    find: /(\w+)=(\w+)&&(\w+)\.length>0,(\w+)=!(\w+)&&\(!\2\|\|\1\),(\w+)=(\w+)&&\(\4\|\|(\w+)\)/g,
+    repl: (_m, hasCustom, byok, list, show, _exp, x, b, w) =>
+      `${hasCustom}=${byok}&&${list}.length>0,${show}=!${byok}||${hasCustom},${x}=${b}&&(${show}||${w})`,
   },
   {
     id: 'P5c',
@@ -81,8 +83,8 @@ const ALL_PATCHES = [
   {
     id: 'P6',
     desc: '自定义模型不再产生 id 占位项',
-    find: /(\w+)=!c&&(\w+)\((\w+)\);(?=!\w+\.some\()/g,
-    repl: (_m, v, fn, arg) => `${v}=${fn}(${arg});`,
+    find: /(\w+)=!(\w+)&&(\w+)\((\w+)\);(?=!\w+\.some\()/g,
+    repl: (_m, v, _flag, fn, arg) => `${v}=${fn}(${arg});`,
   },
   {
     id: 'P13',
@@ -108,13 +110,74 @@ const ALL_PATCHES = [
     find: /static shouldShowCommercialMessage\((\w+,\w+(?:,\w+=!0)?)\)\{(?!return!1)/g,
     repl: (_m, args) => `static shouldShowCommercialMessage(${args}){return!1;`,
   },
+  {
+    id: 'P14',
+    desc: 'experts 模式 isBlockedExpertsModel 不再屏蔽自定义模型（1.43.0 新增）',
+    find: /isBlockedExpertsModel\((\w+),(\w+)\)\{return (\w+)===(\w+\.EXPERTS)&&\(\w+\(\1\)\|\|/g,
+    repl: (_m, model, type, cmp, experts) => `isBlockedExpertsModel(${model},${type}){return ${cmp}===${experts}&&(`,
+  },
+  {
+    id: 'P15',
+    desc: 'experts 模式 isRejectedExpertsModelWrite 不再拒绝写入自定义模型（1.43.0 新增）',
+    find: /isRejectedExpertsModelWrite\((\w+),(\w+)\)\{return (\w+)===(\w+\.EXPERTS)&&\(\w+\(\1\)\|\|/g,
+    repl: (_m, model, type, cmp, experts) => `isRejectedExpertsModelWrite(${model},${type}){return ${cmp}===${experts}&&(`,
+  },
+  {
+    id: 'P16',
+    desc: 'experts 模式 getExpertsModelBlockReason 不再屏蔽自定义模型（1.43.0 新增）',
+    find: /getExpertsModelBlockReason\((\w+),(\w+),(\w+)\)\{if\(\2!==(\w+\.EXPERTS)\)return;const (\w+)=!!\1&&this\.isEnterpriseModelForExperts\(\1\);if\(\1&&\w+\(\1\)\|\|\3&&!\5\)return"unavailable";/g,
+    repl: (_m, model, type, custom, experts, s) => `getExpertsModelBlockReason(${model},${type},${custom}){if(${type}!==${experts})return;const ${s}=!!${model}&&this.isEnterpriseModelForExperts(${model});`,
+  },
+  {
+    id: 'P17',
+    desc: 'experts 模式打开选择器时仍切到自定义标签页',
+    find: /!\w+&&(\w+)\((\w+)\)\?\((\w+)\("custom"\),Pe\(\)\)/g,
+    repl: (_m, fn, arg, setTab) => `${fn}(${arg})?(${setTab}("custom"),Pe())`,
+  },
+  {
+    id: 'P18',
+    desc: 'experts 模式 ModelListSelector 不把 experts 当 inline 屏蔽自定义列表',
+    // bt=Mt||s 同时决定 We（底部自定义列表）与 Ze（custom 分支），改 bt=s
+    find: /(\w+)=(\w+)\|\|(\w+),(\w+)=\3\|\|\2&&(\w+)!=="enabled",/g,
+    repl: (_m, bt, mt, s, dt, c) => `${bt}=${s},${dt}=${s}||${mt}&&${c}!=="enabled",`,
+  },
+  {
+    id: 'P19',
+    desc: 'experts 模式 ModelListSelector 解除 BYOK 账号门控（Lt 恒 false）',
+    find: /(\w+)=\(0,(\w+)\.useMemo\)\(\(\)=>!\w+\((\w+)\?\.user_type,(\w+\.userInfo),\3\?\.is_personal_version\),\[\3,\4\]\)/g,
+    repl: (_m, v, hook, plan, info) => `${v}=(0,${hook}.useMemo)(()=>!1,[${plan},${info}])`,
+  },
+  {
+    id: 'P20',
+    desc: 'RepoWiki 模型策略默认 enabled=true（不再强制 repowiki-flash）',
+    find: /\{enabled:!1,blacklist:\[\],order:\[\],defaultModels:\[\],repoWikiFlash:\{enabled:!0,/g,
+    repl: '{enabled:!0,blacklist:[],order:[],defaultModels:[],repoWikiFlash:{enabled:!0,',
+  },
+  {
+    id: 'P21',
+    desc: 'RepoWiki 模型策略忽略远端 enabled=false',
+    find: /(\w+)=typeof (\w+)\.enabled=="boolean"\?\2\.enabled:(\w+)\.enabled,/g,
+    repl: (_m, v) => `${v}=!0,`,
+  },
+  {
+    id: 'P22',
+    desc: 'RepoWiki 生成解析认可自定义模型（isCustomModelSupportedForUser 恒 true）',
+    find: /(\w+)=(\w+)\((\w+)\.userPlan\?\.user_type,\3\.userInfo,\3\.userPlan\?\.is_personal_version\),(\w+)=/g,
+    repl: (_m, f, _fn, _o, m) => `${f}=!0,${m}=`,
+  },
+  {
+    id: 'P23',
+    desc: 'RepoWiki 选择器 UI 认可自定义模型（isCustomSupported 恒 true）',
+    find: /(\w+)=(\w+)\((\w+)\?\.user_type,(\w+),(\3)\?\.is_personal_version\),(\w+)=\4\?\.orgId/g,
+    repl: (_m, a, _fn, _u, d, _u2, r) => `${a}=!0,${r}=${d}?.orgId`,
+  },
 ];
 
 // 开关按「功能」给：experts 控制 P4（解锁门控）。自定义模型由 Qoder 原生的
 // 「自定义」分组承载，不再往普通模型列表里注入 —— 之前 P2 的 concat 会让同一个
 // 模型同时出现在「Auto/极致」那一层和「自定义」页里，属于重复展示。
 // repowiki 控制 P12。其余是非关键的内部机制，永远应用。
-const KEY_MAP = { experts: ['P4'], repowiki: ['P12'] };
+const KEY_MAP = { experts: ['P4', 'P14', 'P15', 'P16', 'P17', 'P18', 'P19'], repowiki: ['P12', 'P20', 'P21', 'P22', 'P23'] };
 const PATCHES = ALL_PATCHES.filter((p) => {
   if (ONLY) return ONLY.includes(p.id);
   if (SKIP.includes(p.id)) return false;
