@@ -351,7 +351,8 @@ function readModelRecord() {
     const a = v ? JSON.parse(v) : null;
     if (Array.isArray(a)) value = a;
   } catch { /* 记录缺失/损坏时返回 null，轮询侧照常工作 */ }
-  _recCache = { mtimeMs, value };
+  // 失败不缓存，锁解后自动重读
+  if (value) _recCache = { mtimeMs, value };
   return value;
 }
 
@@ -1462,13 +1463,25 @@ const server = http.createServer((req, res) => {
     // 能力字段来自 sqlite 模型记录（sync-model.js 写入）；IDE 轮询器据此热同步，
     // 控制台切上游（自动 sync）后 3s 内生效，无需重启 IDE。
     const recs = readModelRecord();
+    // 读库失败拒答，防 IDE 写回归零字段
+    if (!recs) {
+      res.writeHead(503, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+      res.end('null');
+      return;
+    }
     // active 记录 id 与 admin.js activeRecordId / sync-model slug 规则一致
     const baseId = (cfg && cfg.recordId) || 'model_mocktest';
     const ap = cfg && cfg.activeProfile;
     const rid = (ap && cfg.profiles && cfg.profiles[ap])
       ? `${baseId}_${String(ap).replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'profile'}`
       : baseId;
-    const rec = Array.isArray(recs) ? recs.find((x) => x && x.id === rid) : null;
+    const rec = recs.find((x) => x && x.id === rid) || null;
+    // 缺当前记录也拒答，避免下发 0 值
+    if (!rec) {
+      res.writeHead(503, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+      res.end('null');
+      return;
+    }
     // 版本号=全表内容哈希（基于脱敏后的记录，IDE 写回不含 apiKey 也不会引发假变更）；
     // IDE 轮询器见版本变化即拉 records 重载列表，自己写回内容不变 → 不会循环重载。
     const pubRecs = Array.isArray(recs)
