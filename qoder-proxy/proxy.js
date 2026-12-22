@@ -1341,25 +1341,47 @@ function forward(req, res, bodyChunks) {
 
   const id = log({ kind: 'request', host, method: req.method, url: req.url, bodyLength: body.length });
 
-  const proxyReq = https.request({
-    host, port: 443, path: req.url, method: req.method, headers, agent,
-  }, (upRes) => {
-    // 响应方向同样剥掉逐跳头：上游回的 connection/keep-alive 只描述"它和我们的连接"，
-    // 原样转给客户端会让客户端也断开（实测表现为 IDE 侧每请求重建连接）。
-    // transfer-encoding 保留，让下游分帧与上游一致。
-    const outHeaders = { ...upRes.headers };
-    delete outHeaders['connection'];
-    delete outHeaders['keep-alive'];
-    delete outHeaders['proxy-connection'];
-    res.writeHead(upRes.statusCode, outHeaders);
-    upRes.pipe(res);
-  });
-  proxyReq.on('error', (e) => {
-    log({ kind: 'error', id, message: e.message });
-    if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' });
-    res.end('proxy error: ' + e.message);
-  });
-  proxyReq.end(body);
+  // 空闲超时：僵死连接（ESTABLISHED 但对端不回包）60s 无字节即判死，
+  // 未回响应头时重试 1 次；否则整个 IDE 会永久卡在"正在连接服务..."。
+  const FORWARD_IDLE_TIMEOUT_MS = 60000;
+  const MAX_FORWARD_RETRIES = 1;
+  let forwardRetries = 0;
+  const sendForward = (attempt) => {
+    const proxyReq = https.request({
+      host, port: 443, path: req.url, method: req.method, headers, agent,
+    }, (upRes) => {
+      // 响应方向同样剥掉逐跳头：上游回的 connection/keep-alive 只描述"它和我们的连接"，
+      // 原样转给客户端会让客户端也断开（实测表现为 IDE 侧每请求重建连接）。
+      // transfer-encoding 保留，让下游分帧与上游一致。
+      const outHeaders = { ...upRes.headers };
+      delete outHeaders['connection'];
+      delete outHeaders['keep-alive'];
+      delete outHeaders['proxy-connection'];
+      res.writeHead(upRes.statusCode, outHeaders);
+      upRes.pipe(res);
+    });
+    proxyReq.setTimeout(FORWARD_IDLE_TIMEOUT_MS, () => {
+      log({ kind: 'forward-idle-timeout', id, attempt, headersSent: res.headersSent });
+      proxyReq.destroy(new Error('upstream idle timeout'));
+    });
+    proxyReq.on('error', (e) => {
+      if (res.destroyed || res.writableEnded) return;
+      const detail = String((e && e.message) || e.code || e);
+      const retryable = /idle timeout|ECONNRESET|ECONNREFUSED|EPIPE|socket hang up|before secure TLS/i.test(detail);
+      if (!res.headersSent && forwardRetries < MAX_FORWARD_RETRIES && retryable) {
+        forwardRetries++;
+        log({ kind: 'forward-retry', id, attempt, code: detail });
+        setTimeout(() => sendForward(attempt + 1), 300);
+        return;
+      }
+      log({ kind: 'error', id, message: detail });
+      if (res.headersSent) { res.destroy(); return; }
+      res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end('proxy error: ' + detail);
+    });
+    proxyReq.end(body);
+  };
+  sendForward(1);
 }
 
 // sink 主机的证书上下文：每主机一张 leaf（复用同一个 CA），懒加载后缓存
