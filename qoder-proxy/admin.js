@@ -1215,7 +1215,13 @@ const server = http.createServer(async (req, res) => {
       const logFile = path.join(DIR, '..', '_revert_all_log.txt');
       let lines = [];
       try { lines = fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean); } catch { /* none */ }
-      return send(200, { ok: true, lines, done: lines.some((l) => l.includes('REVERT-ALL DONE')) });
+      // failed 独立返回：失败不能让前端等到轮询超时
+      return send(200, {
+        ok: true,
+        lines,
+        done: lines.some((l) => l.includes('REVERT-ALL DONE')),
+        failed: lines.some((l) => l.includes('REVERT-ALL FAILED')),
+      });
     }
 
     // 应用全部补丁（重装/升级 Qoder 后使用）
@@ -1241,7 +1247,13 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/apply-status') {
       let lines = [];
       try { lines = fs.readFileSync(path.join(DIR, '..', '_apply_all_log.txt'), 'utf8').split('\n').filter(Boolean); } catch { /* none */ }
-      return send(200, { ok: true, lines, done: lines.some((l) => l.includes('APPLY-ALL DONE')) });
+      // failed 独立返回：脚本 3 秒就能 ABORT，不能让前端等到超时才知道失败
+      return send(200, {
+        ok: true,
+        lines,
+        done: lines.some((l) => l.includes('APPLY-ALL DONE')),
+        failed: lines.some((l) => l.includes('APPLY-ALL FAILED')),
+      });
     }
 
     // 重新探测 Qoder 安装目录，或手动指定

@@ -1342,15 +1342,21 @@ function forward(req, res, bodyChunks) {
 
   const id = log({ kind: 'request', host, method: req.method, url: req.url, bodyLength: body.length });
 
-  // 空闲超时：僵死连接（ESTABLISHED 但对端不回包）60s 无字节即判死，
-  // 未回响应头时重试 1 次；否则整个 IDE 会永久卡在"正在连接服务..."。
-  const FORWARD_IDLE_TIMEOUT_MS = 60000;
+  // 超时分两段：等响应头 8s（比 IDE 自己的 10s 超时短，坏连接能在 IDE 放弃前重试），
+  // 收到响应头后放宽到 60s。未收到响应头时对瞬时错误重试 1 次。
+  const FORWARD_HEAD_TIMEOUT_MS = 8000;
+  const FORWARD_BODY_IDLE_TIMEOUT_MS = 60000;
   const MAX_FORWARD_RETRIES = 1;
   let forwardRetries = 0;
+  let currentReq = null;
   const sendForward = (attempt) => {
     const proxyReq = https.request({
       host, port: 443, path: req.url, method: req.method, headers, agent,
     }, (upRes) => {
+      proxyReq.setTimeout(FORWARD_BODY_IDLE_TIMEOUT_MS, () => {
+        log({ kind: 'forward-idle-timeout', id, attempt, stage: 'body' });
+        proxyReq.destroy(new Error('upstream idle timeout'));
+      });
       // 响应方向同样剥掉逐跳头：上游回的 connection/keep-alive 只描述"它和我们的连接"，
       // 原样转给客户端会让客户端也断开（实测表现为 IDE 侧每请求重建连接）。
       // transfer-encoding 保留，让下游分帧与上游一致。
@@ -1361,8 +1367,9 @@ function forward(req, res, bodyChunks) {
       res.writeHead(upRes.statusCode, outHeaders);
       upRes.pipe(res);
     });
-    proxyReq.setTimeout(FORWARD_IDLE_TIMEOUT_MS, () => {
-      log({ kind: 'forward-idle-timeout', id, attempt, headersSent: res.headersSent });
+    currentReq = proxyReq;
+    proxyReq.setTimeout(FORWARD_HEAD_TIMEOUT_MS, () => {
+      log({ kind: 'forward-idle-timeout', id, attempt, stage: 'header' });
       proxyReq.destroy(new Error('upstream idle timeout'));
     });
     proxyReq.on('error', (e) => {
@@ -1382,6 +1389,13 @@ function forward(req, res, bodyChunks) {
     });
     proxyReq.end(body);
   };
+  // 客户端已断开（IDE 超时/取消）：立刻掐掉上游请求，否则僵尸请求占满 maxSockets
+  res.on('close', () => {
+    if (!res.writableEnded && currentReq && !currentReq.destroyed) {
+      log({ kind: 'client-abort-upstream', id, headersSent: res.headersSent });
+      currentReq.destroy();
+    }
+  });
   sendForward(1);
 }
 

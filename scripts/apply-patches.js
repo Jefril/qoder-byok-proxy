@@ -346,7 +346,11 @@ function main() {
       const fd = fs.openSync(f, 'r+');
       fs.closeSync(fd);
     } catch (e) {
-      Log(`ABORT: 写探测失败 ${path.basename(f)}: ${e.message}（IDE 未退出/文件被占用）`);
+      // EPERM 也可能是 macOS 拒写（App 管理授权/quarantine），不一定是文件被占用
+      const hint = e.code === 'EPERM'
+        ? '可能是 macOS 拒绝写入：系统设置→隐私与安全性→App 管理里给 node 授权，或清掉 app 的 quarantine 后重试'
+        : 'IDE 未退出/文件被占用';
+      Log(`ABORT: 写探测失败 ${path.basename(f)}: ${e.message}（${hint}）`);
       Log('APPLY-ALL FAILED');
       process.exit(2);
     }

@@ -8,6 +8,8 @@
 // 退出码：0 成功；2 配置缺失；5 sqlite 失败
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const https = require('https');
 const { spawnSync } = require('child_process');
 const Q = require('./qoder-paths');
 
@@ -48,6 +50,27 @@ const DB = path.join(Q.userDataDir(APP), 'User', 'globalStorage', 'state.vscdb')
 // 单引号翻倍：拼进 SQL 的所有值必须过这里，displayName 里有 ' 时 UPDATE 才不会静默失败
 const sqlLit = (v) => String(v).replace(/'/g, "''");
 
+// 直连 GET JSON；agent:false 避开 NODE_USE_ENV_PROXY 自动挂 env 代理
+function directGetJson(urlStr, headers, timeoutMs) {
+  const u = new URL(urlStr);
+  const mod = u.protocol === 'http:' ? http : https;
+  return new Promise((resolve, reject) => {
+    const req = mod.request(
+      { host: u.hostname, port: u.port || 443, path: u.pathname + u.search, method: 'GET', headers, timeout: timeoutMs, agent: false },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => (body += c));
+        res.on('end', () => {
+          try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('direct fetch timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 // 同 baseUrl+key 的网关查询只打一次
 function gwFetcher() {
   const cache = new Map();
@@ -55,16 +78,20 @@ function gwFetcher() {
     const k = `${baseUrl}|${apiKey}`;
     if (cache.has(k)) return cache.get(k);
     let j = null;
-    // 直连 Cloudflare 间歇抖动，最多 3 次、间隔 1s，仍败则用配置兜底
+    const url = `${baseUrl.replace(/\/+$/, '')}/models`;
+    const headers = { authorization: `Bearer ${apiKey}` };
+    // 直连 Cloudflare 间歇抖动，最多 3 次、间隔 1s
     for (let i = 0; i < 3 && !j; i++) {
       if (i) await new Promise((r) => setTimeout(r, 1000));
       try {
-        const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/models`, {
-          headers: { authorization: `Bearer ${apiKey}` },
-          signal: AbortSignal.timeout(15000),
-        });
+        const res = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
         if (res.ok) j = await res.json();
       } catch { /* 网关失败降级，用配置兜底 */ }
+    }
+    // env 代理（Clash）坏时 fetch 全败，直连兜底
+    for (let i = 0; i < 2 && !j; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 1000));
+      try { j = await directGetJson(url, headers, 8000); } catch { /* ignore */ }
     }
     cache.set(k, j);
     return j;

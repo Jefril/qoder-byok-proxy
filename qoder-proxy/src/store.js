@@ -220,14 +220,18 @@ const actions = {
     try {
       state.loading = true;
       const result = await api.applyPatches();
-      
-      // 轮询直到完成
-      for (let i = 0; i < 40; i++) {
-        await new Promise((r) => setTimeout(r, 3000));
+
+      // 轮询直到完成或失败（失败不等满 90 次，立即抛出）
+      for (let i = 0; i < 90; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
         const status = await api.getApplyStatus();
         if (status.done) break;
+        if (status.failed) {
+          const last = (status.lines || []).filter((l) => l.startsWith('ABORT')).pop();
+          throw new Error(last || '应用补丁失败，详见 _apply_all_log.txt');
+        }
       }
-      
+
       await actions.loadStatus();
       return result;
     } catch (error) {
@@ -237,18 +241,22 @@ const actions = {
       state.loading = false;
     }
   },
-  
+
   // 回滚补丁
   async revertPatches() {
     try {
       state.loading = true;
       const result = await api.revertPatches();
-      
-      // 轮询直到完成
-      for (let i = 0; i < 40; i++) {
-        await new Promise((r) => setTimeout(r, 3000));
+
+      // 轮询直到完成或失败（失败不等满 90 次，立即抛出）
+      for (let i = 0; i < 90; i++) {
+        await new Promise((r) => setTimeout(r, 2000));
         const status = await api.getRevertStatus();
         if (status.done) break;
+        if (status.failed) {
+          const last = (status.lines || []).filter((l) => l.startsWith('ABORT')).pop();
+          throw new Error(last || '回滚失败，详见 _revert_all_log.txt');
+        }
       }
       
       await actions.loadStatus();

@@ -221,10 +221,10 @@ export default {
       `,
       footer: `
         <div class="flex flex-col gap-2">
-          <button class="btn btn--primary w-full" data-pt="apply">${Icon.save}<span>应用补丁${dirty.length ? `（${dirty.length} 项变更）` : ''}</span></button>
+          <button class="btn btn--primary w-full" data-pt="apply" ${this.busy ? 'disabled' : ''}>${Icon.save}<span>${this.busy === 'apply' ? '应用中…' : `应用补丁${dirty.length ? `（${dirty.length} 项变更）` : ''}`}</span></button>
           <div class="flex gap-2">
-            <button class="btn btn--danger flex-1" data-pt="revert">回滚</button>
-            <button class="btn btn--ghost flex-1" data-pt="refresh">${Icon.refresh}<span>刷新</span></button>
+            <button class="btn btn--danger flex-1" data-pt="revert" ${this.busy ? 'disabled' : ''}>${this.busy === 'revert' ? '回滚中…' : '回滚'}</button>
+            <button class="btn btn--ghost flex-1" data-pt="refresh" ${this.busy ? 'disabled' : ''}>${Icon.refresh}<span>刷新</span></button>
           </div>
         </div>
       `,
@@ -287,9 +287,10 @@ export default {
       const orig = btn.innerHTML;
 
       if (act === 'apply') {
+        if (this.busy) return;
         if (!confirm(`应用补丁会关闭 Qoder、覆盖 bundle${state.isMac ? '' : '，需要管理员权限'}。\n\n继续？`)) return;
-        btn.disabled = true;
-        btn.innerHTML = '应用中…';
+        this.busy = 'apply';
+        this.renderActions();
         try {
           await actions.applyPatches();
           await actions.loadStatus();
@@ -297,16 +298,17 @@ export default {
         } catch (err) {
           toast.error(err.message || '应用失败');
         } finally {
-          btn.disabled = false;
-          btn.innerHTML = orig;
+          this.busy = null;
+          this.renderActions();
         }
         return;
       }
 
       if (act === 'revert') {
+        if (this.busy) return;
         if (!confirm('回滚会把补丁全部还原为官方版本，并重新打开自动更新。\n\n继续？')) return;
-        btn.disabled = true;
-        btn.innerHTML = '回滚中…';
+        this.busy = 'revert';
+        this.renderActions();
         try {
           await actions.revertPatches();
           await actions.loadStatus();
@@ -314,8 +316,8 @@ export default {
         } catch (err) {
           toast.error(err.message || '回滚失败');
         } finally {
-          btn.disabled = false;
-          btn.innerHTML = orig;
+          this.busy = null;
+          this.renderActions();
         }
         return;
       }
